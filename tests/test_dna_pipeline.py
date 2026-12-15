@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import torch
 
 from experiments.dna.prepare import FILENAMES, prepare
 from experiments.dna.train import main as train_main
@@ -79,8 +80,23 @@ class PipelineTests(unittest.TestCase):
             with patch("sys.argv", arguments):
                 train_main()
             self.assertTrue((output / "best.pt").is_file())
+            self.assertTrue((output / "best_kmer.pt").is_file())
             self.assertTrue((output / "last.pt").is_file())
             self.assertIn("kmer_pearson", json.loads((output / "test.json").read_text()))
+
+            # Resuming keeps the prior validation selection and appends epochs.
+            config["epochs"] = 3
+            config_path.write_text(json.dumps(config))
+            resumed = ["train.py", "--config", str(config_path), "--data", str(processed),
+                       "--output", str(output), "--device", "cpu", "--resume", str(output / "last.pt")]
+            with patch("sys.argv", resumed):
+                train_main()
+            validation = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()
+                          if '"split": "valid"' in line]
+            self.assertEqual([row["epoch"] for row in validation], [0, 1, 2])
+            best_kmer_step = max(validation, key=lambda row: row["kmer_pearson"])["step"]
+            best_kmer = torch.load(output / "best_kmer.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(best_kmer["method"]["iteration"], best_kmer_step)
 
 
 if __name__ == "__main__":

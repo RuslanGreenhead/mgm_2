@@ -115,6 +115,20 @@ def save_checkpoint(path: Path, model: PromoterRMGM, epoch: int, next_batch: int
     os.replace(staging, path)
 
 
+def best_kmer_from_history(path: Path) -> float:
+    """Recover the validation-only 6-mer selection threshold across Slurm stages."""
+    if not path.exists():
+        return float("-inf")
+    best = float("-inf")
+    with path.open() as history:
+        for line in history:
+            if line.strip():
+                event = json.loads(line)
+                if event.get("split") == "valid":
+                    best = max(best, float(event["kmer_pearson"]))
+    return best
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, default=ROOT / "configs/dna/rmgm.json")
@@ -160,6 +174,7 @@ def main() -> None:
                                                        "data_manifest": manifest,
                                                        "git_commit": git_commit(), "device": str(device)}, indent=2) + "\n")
     start_epoch, start_batch, best_score = 0, 0, float("-inf")
+    best_kmer_score = best_kmer_from_history(args.output / "history.jsonl") if args.resume else float("-inf")
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=False)
         for key in ("seed", "batch_size", "width", "critic_width", "blocks", "train_shift"):
@@ -210,6 +225,10 @@ def main() -> None:
                 if score > best_score:
                     best_score = score
                     save_checkpoint(args.output / "best.pt", model, epoch + 1, 0, config, rng, best_score)
+                if metrics["kmer_pearson"] > best_kmer_score:
+                    best_kmer_score = metrics["kmer_pearson"]
+                    save_checkpoint(args.output / "best_kmer.pt", model, epoch + 1, 0,
+                                    config, rng, best_score)
             save_checkpoint(args.output / "last.pt", model, epoch + 1, 0, config, rng, best_score)
             if args.max_steps and model.iteration >= args.max_steps:
                 break

@@ -13,7 +13,8 @@ import torch
 
 from rmgm.dna.data import PromoterArrays
 from rmgm.dna.evaluation import kmer_counts, kmer_pearson
-from rmgm.dna.geometry import fisher_rao_distance, from_logits, path, sphere_exp, sphere_log, target_sphere
+from rmgm.dna.geometry import (critic_orthant_jitter, fisher_rao_distance, from_logits,
+                               path, sphere_exp, sphere_log, target_sphere)
 from rmgm.dna.method import PromoterRMGM
 
 
@@ -48,6 +49,25 @@ class GeometryTests(unittest.TestCase):
         (midpoint.square().sum() + velocity.square().sum()).backward()
         self.assertTrue(torch.isfinite(logits.grad).all())
 
+    def test_critic_jitter_stays_on_positive_sphere_and_transports_target(self):
+        x = target_sphere(torch.tensor([[0, 1, 2, 3, 4]]))
+        velocity = torch.randn(x.shape)
+        velocity -= (velocity * x).sum(-1, keepdim=True) * x
+        time = torch.full((1, 1, 1), 0.5)
+        noisy, transported = critic_orthant_jitter(
+            x, velocity, time, 0.02, torch.Generator().manual_seed(7))
+        self.assertTrue(torch.all(noisy >= 0))
+        torch.testing.assert_close(noisy.square().sum(-1), torch.ones(1, 5), atol=1e-6, rtol=1e-6)
+        self.assertLess(float((noisy * transported).sum(-1).abs().max()), 1e-6)
+        torch.testing.assert_close(transported.norm(dim=-1), velocity.norm(dim=-1), atol=1e-5, rtol=1e-5)
+        angle = torch.acos((x * noisy).sum(-1).clamp(-1, 1))
+        self.assertTrue(torch.all(angle <= 0.02001))
+        self.assertGreater(float(angle.mean()), 0)
+        zero, original = critic_orthant_jitter(
+            x, velocity, time, 0.0, torch.Generator().manual_seed(7))
+        self.assertIs(zero, x)
+        self.assertIs(original, velocity)
+
 
 class MetricTests(unittest.TestCase):
     def test_pooled_kmers_and_unknowns(self):
@@ -58,6 +78,22 @@ class MetricTests(unittest.TestCase):
 
 
 class MethodTests(unittest.TestCase):
+    def test_noisy_critic_update_and_clean_generator_path(self):
+        config = {"width": 8, "critic_width": 8, "blocks": 1, "critic_warmup": 0,
+                  "critic_steps": 1, "critic_noise_angle": 0.02}
+        method = PromoterRMGM(config, torch.device("cpu"))
+        labels = torch.randint(0, 4, (2, 32))
+        signal = torch.rand(2, 32, 1)
+        clean = method.observation(labels, signal, torch.Generator().manual_seed(4))
+        noisy = method.observation(labels, signal, torch.Generator().manual_seed(4), critic_noise=True)
+        torch.testing.assert_close(clean[0], noisy[0])
+        self.assertGreater(float((clean[1] - noisy[1]).abs().max()), 0)
+        self.assertTrue(torch.all(noisy[1] >= 0))
+        result = method.update(labels, signal, torch.Generator().manual_seed(5))
+        self.assertTrue(result["generator_updated"])
+        self.assertTrue(np.isfinite(result["critic_loss"]))
+        self.assertTrue(np.isfinite(result["generator_loss"]))
+
     def test_conditional_update_and_checkpoint(self):
         config = {"width": 8, "critic_width": 8, "blocks": 1, "critic_warmup": 1,
                   "critic_steps": 1, "ema_decay": 0.9}

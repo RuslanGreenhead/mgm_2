@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import torch
 
-from .geometry import mean_inner, path, target_sphere
+from .geometry import critic_orthant_jitter, mean_inner, path, target_sphere
 from .networks import Critic, Generator
 
 
@@ -24,7 +24,8 @@ class PromoterRMGM:
         self.generator_updates = 0
         self.critic_updates = 0
 
-    def observation(self, labels: torch.Tensor, signal: torch.Tensor, rng: torch.Generator):
+    def observation(self, labels: torch.Tensor, signal: torch.Tensor, rng: torch.Generator,
+                    critic_noise: bool = False):
         noise = torch.randn((*labels.shape, 4), device=self.device, generator=rng)
         x0 = self.generator(noise, signal)
         target = target_sphere(labels).to(self.device)
@@ -32,6 +33,9 @@ class PromoterRMGM:
         hidden = torch.randint(0, 2, (len(labels), 1, 1), device=self.device, generator=rng)
         s = t + hidden * (1.0 - 2.0 * t)
         x, velocity = path(x0, target, s)
+        if critic_noise:
+            x, velocity = critic_orthant_jitter(
+                x, velocity, t, float(self.config.get("critic_noise_angle", 0.0)), rng)
         return t, x, velocity
 
     def update(self, labels: torch.Tensor, signal: torch.Tensor, rng: torch.Generator) -> dict:
@@ -42,7 +46,7 @@ class PromoterRMGM:
         n_critic = 1 if warmup else int(self.config.get("critic_steps", 5))
         for _ in range(n_critic):
             with torch.no_grad():
-                t, x, velocity = self.observation(labels, signal, rng)
+                t, x, velocity = self.observation(labels, signal, rng, critic_noise=True)
             self.opt_c.zero_grad(set_to_none=True)
             residual = self.critic(t, x, signal) - velocity
             critic_loss = mean_inner(residual, residual)

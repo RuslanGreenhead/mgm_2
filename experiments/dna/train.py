@@ -26,6 +26,8 @@ def load_config(path: Path) -> dict:
     config = json.loads(path.read_text())
     if config["seed"] < 0 or config["batch_size"] < 1:
         raise ValueError("Invalid seed or batch size")
+    if float(config.get("critic_noise_angle", 0.0)) < 0:
+        raise ValueError("critic_noise_angle must be nonnegative")
     return config
 
 
@@ -177,6 +179,8 @@ def main() -> None:
     best_kmer_score = best_kmer_from_history(args.output / "history.jsonl") if args.resume else float("-inf")
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=False)
+        if float(state["config"].get("critic_noise_angle", 0.0)) != float(config.get("critic_noise_angle", 0.0)):
+            raise ValueError("Cannot resume with a different critic_noise_angle")
         for key in ("seed", "batch_size", "width", "critic_width", "blocks", "train_shift"):
             if state["config"].get(key) != config.get(key):
                 raise ValueError(f"Resume configuration changed: {key}")

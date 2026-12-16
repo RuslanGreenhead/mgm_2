@@ -81,6 +81,15 @@ through the frozen critic. Loss inner products use the unit-sphere metric,
 averaged over bases and batch. Fisher-Rao distances are twice the product-
 sphere distance; this uniform factor would scale both losses by four.
 
+For the critic-only noise ablation, set `critic_noise_angle` in the configuration
+(for example, `configs/dna/rmgm_b128_noisy_critic_pilot.json`). Each nucleotide's
+clean critic path point receives a random unit tangent direction with angle
+`critic_noise_angle * sqrt(4*t*(1-t))`. The perturbed point is folded into the
+positive orthant so it remains a square-root probability; the clean path
+velocity is parallel transported to that actual point. Generator observations
+remain clean. This parameter is an angular scale in radians, not the Euclidean
+Gaussian variance parameter used in the original MGM image experiments.
+
 An exploratory generator initialization is available through
 `warmup_generator.py --steps 1000`, followed by `train.py --generator-init
 PATH/generator_warmup.pt`. It trains the same conditional generator to map

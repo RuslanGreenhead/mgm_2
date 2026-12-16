@@ -44,6 +44,28 @@ def sphere_exp(x: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return x * torch.cos(r) + v * sinc
 
 
+def critic_orthant_jitter(x: torch.Tensor, velocity: torch.Tensor, time: torch.Tensor,
+                          angle: float, rng: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+    """Jitter critic observations by a per-base angle on the positive sphere.
+
+    Folding the exponential-map result into the positive orthant keeps each
+    four-coordinate point a valid square-root categorical distribution. The
+    clean target is parallel transported to the *actual* folded observation.
+    """
+    if angle < 0:
+        raise ValueError("critic_noise_angle must be nonnegative")
+    if angle == 0:
+        return x, velocity
+    direction = tangent(x, torch.randn(x.shape, device=x.device, dtype=x.dtype, generator=rng))
+    direction = F.normalize(direction, dim=-1)
+    amplitude = angle * torch.sqrt((4 * time * (1 - time)).clamp_min(0))
+    noisy = F.normalize(sphere_exp(x, direction * amplitude).abs(), dim=-1)
+    dot = (x * noisy).sum(dim=-1, keepdim=True)
+    transported = velocity - ((velocity * noisy).sum(dim=-1, keepdim=True)
+                              / (1 + dot).clamp_min(1e-8)) * (x + noisy)
+    return noisy, tangent(noisy, transported)
+
+
 def path(x0: torch.Tensor, x1: torch.Tensor, time: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Shortest product geodesic and its velocity, both [B,L,4]."""
     delta = sphere_log(x0, x1)

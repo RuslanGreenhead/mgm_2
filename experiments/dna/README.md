@@ -100,6 +100,54 @@ Warmup inputs differ from the Gaussian latent used at generation time; this
 adaptation must be compared against a no-warmup run for both quality and
 sequence diversity before it becomes the default protocol.
 
+### Batch-128 pilot with denoiser initialization
+
+The pilot trains one denoiser on Gaussian-corrupted sequence inputs and their
+matching CAGE profiles. Some inputs are pure Gaussian draws, matching the
+generator's input distribution. The denoiser saves weights at step 1,000 and
+at the final step. It measures reconstruction error on up to 512 fixed
+validation examples at noise fractions 0.25, 0.75, and 1.0.
+
+Use the setup below in both Slurm jobs and submit the pilot with an `afterok`
+dependency on the denoising job.
+
+```bash
+cd "$HOME/mgm_2"
+export PYTHONPATH="$PWD/src:$PWD"
+PYTHON="$PWD/.venv-zhores-b200/bin/python"
+FANTOM="$HOME/fantom"
+RUN="$FANTOM/runs/rmgm/seed0_b128_warm5000"
+CONFIG=configs/dna/rmgm_b128_warmup_pilot.json
+```
+
+```bash
+# Denoising job
+"$PYTHON" -u experiments/dna/warmup_generator.py --mode gaussian --steps 5000 \
+  --config "$CONFIG" --data "$FANTOM/processed/promoters_rmf10" --output "$RUN/init"
+```
+
+```bash
+# R-MGM pilot job
+"$PYTHON" -u experiments/dna/train.py --config "$CONFIG" \
+  --data "$FANTOM/processed/promoters_rmf10" --output "$RUN" \
+  --denoiser-init "$RUN/init/denoiser_5000.pt" --device cuda --eval-sei \
+  --sei-data-dir "$FANTOM/raw/promoter_design"
+```
+
+The generator and its EMA inherit the full denoiser. The critic inherits the
+shared input filters and residual blocks. Its time input weights start at zero,
+and it keeps a fresh output head. Both optimizers start fresh. In the R-MGM
+history, `valid_initial` at step zero records the initial validation metrics.
+The subsequent `valid` entries determine the best checkpoints.
+
+For a local smoke test, copy the config to a temporary directory and set
+`width` and `critic_width` to 8, `blocks` to 1, `batch_size` to 4, and
+`critic_warmup` and `critic_steps` to 1. Use your local Python environment,
+prepared data path, a fresh output directory, and `--device cpu` for both
+commands. Use `--steps 2 --valid-examples 8` for denoising and pass
+`denoiser_2.pt`, `--max-steps 2`, and `--max-valid-examples 8` to the pilot.
+Omit `--eval-sei` for this quick CPU check.
+
 Use `--seed 0`, `--seed 1`, and `--seed 2` with distinct output directories for
 the three full runs. The runner uses plain PyTorch and JSON configuration, so the same command can
 be placed in a Slurm job once cluster paths, GPU limits, and environment modules

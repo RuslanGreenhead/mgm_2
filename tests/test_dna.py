@@ -78,6 +78,33 @@ class MetricTests(unittest.TestCase):
 
 
 class MethodTests(unittest.TestCase):
+    def test_denoiser_initialization_and_joint_update(self):
+        config = {"width": 8, "critic_width": 8, "blocks": 1,
+                  "critic_warmup": 0, "critic_steps": 1}
+        device = torch.device("cpu")
+        denoiser = PromoterRMGM(config, device).generator
+        model = PromoterRMGM(config, device)
+        original_head = {key: value.clone() for key, value in model.critic.net.head.state_dict().items()}
+
+        model.initialize_from_denoiser(denoiser.state_dict())
+        torch.testing.assert_close(model.generator.state_dict(), denoiser.state_dict())
+        torch.testing.assert_close(model.ema.state_dict(), denoiser.state_dict())
+        torch.testing.assert_close(model.critic.net.blocks.state_dict(), denoiser.net.blocks.state_dict())
+        torch.testing.assert_close(model.critic.net.head.state_dict(), original_head)
+        point = target_sphere(torch.randint(0, 4, (2, 32)))
+        signal = torch.rand(2, 32, 1)
+        early = model.critic(torch.full((2, 1, 1), 0.1), point, signal)
+        late = model.critic(torch.full((2, 1, 1), 0.4), point, signal)
+        torch.testing.assert_close(early, late)
+        torch.testing.assert_close((point * early).sum(-1), torch.zeros(2, 32), atol=1e-6, rtol=0)
+
+        result = model.update(point.argmax(-1), signal, torch.Generator().manual_seed(7))
+        self.assertTrue(result["generator_updated"])
+        self.assertTrue(np.isfinite(result["critic_loss"]))
+        self.assertTrue(np.isfinite(result["generator_loss"]))
+        self.assertFalse(torch.equal(model.critic.net.head[-1].weight, original_head["2.weight"]))
+        self.assertFalse(torch.equal(model.generator.net.head[-1].weight, denoiser.net.head[-1].weight))
+
     def test_noisy_critic_update_and_clean_generator_path(self):
         config = {"width": 8, "critic_width": 8, "blocks": 1, "critic_warmup": 0,
                   "critic_steps": 1, "critic_noise_angle": 0.02}

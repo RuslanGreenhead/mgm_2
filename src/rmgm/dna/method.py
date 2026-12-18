@@ -24,6 +24,24 @@ class PromoterRMGM:
         self.generator_updates = 0
         self.critic_updates = 0
 
+    @torch.no_grad()
+    def initialize_from_denoiser(self, weights: dict[str, torch.Tensor]) -> None:
+        """Transfer a conditional denoiser into a fresh generator and critic."""
+        generator = self.generator.net
+        critic = self.critic.net
+        if (generator.stem.out_channels != critic.stem.out_channels
+                or len(generator.blocks) != len(critic.blocks)):
+            raise ValueError("Denoiser initialization requires matching generator and critic backbones")
+
+        self.generator.load_state_dict(weights)
+        self.ema.load_state_dict(weights)
+        critic.blocks.load_state_dict(generator.blocks.state_dict())
+        # Both stems begin with four sequence channels and one CAGE channel.
+        # The critic's additional time features initially contribute zero.
+        critic.stem.weight.zero_()
+        critic.stem.weight[:, :generator.stem.in_channels].copy_(generator.stem.weight)
+        critic.stem.bias.copy_(generator.stem.bias)
+
     def observation(self, labels: torch.Tensor, signal: torch.Tensor, rng: torch.Generator,
                     critic_noise: bool = False):
         noise = torch.randn((*labels.shape, 4), device=self.device, generator=rng)

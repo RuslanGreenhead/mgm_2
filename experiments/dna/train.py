@@ -138,9 +138,12 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=ROOT / "outputs/dna/default")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, help="Override the configured seed for repeated runs")
-    parser.add_argument("--resume", type=Path)
-    parser.add_argument("--generator-init", type=Path,
-                        help="Generator warmup checkpoint; only for a fresh run")
+    initialization = parser.add_mutually_exclusive_group()
+    initialization.add_argument("--resume", type=Path)
+    initialization.add_argument("--generator-init", type=Path,
+                                help="Generator-only warmup checkpoint")
+    initialization.add_argument("--denoiser-init", type=Path,
+                                help="Gaussian denoising checkpoint for generator and critic")
     parser.add_argument("--max-steps", type=int, help="Short local smoke run")
     parser.add_argument("--max-valid-examples", type=int,
                         help="Limit validation examples for a smoke run only")
@@ -149,8 +152,6 @@ def main() -> None:
                         help="Directory containing best.sei.model.pth.tar and target.sei.names")
     parser.add_argument("--test", action="store_true", help="Evaluate the selected checkpoint on chr8/9")
     args = parser.parse_args()
-    if args.resume and args.generator_init:
-        parser.error("--resume and --generator-init cannot be combined")
     config = load_config(args.config)
     if args.seed is not None:
         config["seed"] = args.seed
@@ -160,21 +161,24 @@ def main() -> None:
     device = choose_device(args.device)
     rng = torch.Generator(device=device).manual_seed(int(config["seed"]) + 1000)
     model = PromoterRMGM(config, device)
-    if args.generator_init:
-        warmup = torch.load(args.generator_init, map_location=device, weights_only=True)
-        for key in ("seed", "width", "blocks", "train_shift"):
-            if warmup["config"].get(key) != config.get(key):
+    warmup_path = args.denoiser_init or args.generator_init
+    if warmup_path:
+        warmup = torch.load(warmup_path, map_location=device, weights_only=True)
+        for key, default in (("seed", 0), ("width", 256), ("blocks", 20), ("train_shift", 10)):
+            if warmup["config"].get(key, default) != config.get(key, default):
                 raise ValueError(f"Generator warmup configuration changed: {key}")
-        model.generator.load_state_dict(warmup["generator"])
-        model.ema.load_state_dict(warmup["generator"])
-        config["generator_warmup_steps"] = int(warmup["steps"])
+        if args.denoiser_init:
+            if warmup.get("corruption") != "gaussian":
+                raise ValueError("--denoiser-init requires a checkpoint from --mode gaussian")
+            model.initialize_from_denoiser(warmup["generator"])
+            config["denoiser_init"] = str(warmup_path.resolve())
+            config["denoiser_steps"] = int(warmup["steps"])
+        else:
+            model.generator.load_state_dict(warmup["generator"])
+            model.ema.load_state_dict(warmup["generator"])
+            config["generator_warmup_steps"] = int(warmup["steps"])
     args.output.mkdir(parents=True, exist_ok=True)
     manifest = verify_prepared(args.data)
-    (args.output / "run.json").write_text(json.dumps({"config": config,
-                                                       "generator_init": str(args.generator_init) if args.generator_init else None,
-                                                       "max_valid_examples": args.max_valid_examples,
-                                                       "data_manifest": manifest,
-                                                       "git_commit": git_commit(), "device": str(device)}, indent=2) + "\n")
     start_epoch, start_batch, best_score = 0, 0, float("-inf")
     best_kmer_score = best_kmer_from_history(args.output / "history.jsonl") if args.resume else float("-inf")
     if args.resume:
@@ -185,6 +189,9 @@ def main() -> None:
             if state["config"].get(key) != config.get(key):
                 raise ValueError(f"Resume configuration changed: {key}")
         model.load_state_dict(state["method"])
+        for key in ("denoiser_init", "denoiser_steps"):
+            if key in state["config"]:
+                config[key] = state["config"][key]
         start_epoch = state["epoch"]
         start_batch = state.get("next_batch", 0)
         best_score = state["best_score"]
@@ -194,12 +201,33 @@ def main() -> None:
         torch.set_rng_state(state["torch_rng"].cpu())
         np.random.set_state(state["numpy_rng"])
         random.setstate(state["python_rng"])
+    metadata = {
+        "config": config,
+        "generator_init": str(args.generator_init) if args.generator_init else None,
+        "denoiser_init": config.get("denoiser_init"),
+        "max_valid_examples": args.max_valid_examples,
+        "data_manifest": manifest,
+        "git_commit": git_commit(),
+        "device": str(device),
+    }
+    (args.output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     valid_loader = make_loader(args.data, "valid", config)
     sei = None
     if args.eval_sei:
         sei = KGDMSeiMetric(Path(config["sei_data_dir"]), ROOT / "external/kgdm-author/dna")
     started = time.monotonic()
     with (args.output / "history.jsonl").open("a") as history:
+        if args.denoiser_init:
+            initial_rng = torch.Generator(device=device).manual_seed(int(config["seed"]) + 2000)
+            metrics = evaluate(model, valid_loader, initial_rng, sei,
+                               max_examples=args.max_valid_examples,
+                               sei_batch_size=int(config.get("sei_batch_size", 1)))
+            # Use a distinct split label so plots and checkpoint selection keep
+            # interpreting the usual zero-based validation epochs as before.
+            event = {"epoch": 0, "step": 0, "split": "valid_initial", **metrics}
+            history.write(json.dumps(event) + "\n")
+            history.flush()
+            print(event, flush=True)
         for epoch in range(start_epoch, int(config["epochs"])):
             train_loader = make_loader(args.data, "train", config, epoch)
             for batch_index, (labels, signal) in enumerate(train_loader):

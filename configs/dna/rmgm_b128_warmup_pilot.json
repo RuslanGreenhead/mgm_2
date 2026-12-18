@@ -1,0 +1,21 @@
+{
+  "seed": 0,
+  "epochs": 30,
+  "batch_size": 128,
+  "num_workers": 0,
+  "width": 256,
+  "critic_width": 256,
+  "blocks": 20,
+  "critic_warmup": 500,
+  "critic_steps": 5,
+  "critic_noise_angle": 0.0,
+  "lr_g": 0.0002,
+  "lr_c": 0.0002,
+  "grad_clip": 1.0,
+  "ema_decay": 0.999,
+  "train_shift": 10,
+  "eval_every_epochs": 1,
+  "sei_batch_size": 1,
+  "checkpoint_every_steps": 1000,
+  "log_every": 50
+}

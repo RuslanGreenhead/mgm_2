@@ -1,4 +1,4 @@
-"""Measure the batch-128 warm-start pilot on two GPUs in one node."""
+"""Measure the batch-128 warm-start pilot on two or four GPUs in one node."""
 
 from __future__ import annotations
 
@@ -22,8 +22,10 @@ def main() -> None:
     parser.add_argument("--denoiser-init", type=Path, required=True)
     parser.add_argument("--sei-data-dir", type=Path, required=True)
     args = parser.parse_args()
-    if int(os.environ.get("WORLD_SIZE", "1")) != 2:
-        parser.error("Launch with torchrun and two processes")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    if world_size not in (2, 4) or local_world_size != world_size:
+        parser.error("Launch with torchrun and two or four processes on one node")
 
     rank = int(os.environ["RANK"])
     # Each process reads an independent copy of the same benchmark configuration.
@@ -51,6 +53,8 @@ def main() -> None:
         "--eval-sei", "--sei-data-dir", str(args.sei_data_dir),
     ]
     if rank == 0:
+        print(f"DDP ranks: {world_size}, global batch: {config['batch_size']}, "
+              f"batch per GPU: {config['batch_size'] // world_size}", flush=True)
         print(f"Denoiser: {args.denoiser_init}", flush=True)
     try:
         with patch.object(sys, "argv", argv), patch.object(train, "load_config", return_value=config), \

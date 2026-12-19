@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import time
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch.utils.data import DataLoader
 
 from rmgm.dna.data import PromoterArrays, verify_prepared
@@ -107,13 +109,14 @@ def evaluate(model: PromoterRMGM, loader: DataLoader, rng: torch.Generator,
 
 
 def save_checkpoint(path: Path, model: PromoterRMGM, epoch: int, next_batch: int, config: dict,
-                    rng: torch.Generator, best_score: float) -> None:
+                    rng: torch.Generator, best_score: float,
+                    rank_rng: list[torch.Tensor] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_suffix(path.suffix + ".tmp")
     torch.save({"method": model.state_dict(), "epoch": epoch, "next_batch": next_batch, "config": config,
                 "rng": rng.get_state(), "torch_rng": torch.get_rng_state(),
                 "numpy_rng": np.random.get_state(), "python_rng": random.getstate(),
-                "best_score": best_score}, staging)
+                "best_score": best_score, "rank_rng": rank_rng}, staging)
     os.replace(staging, path)
 
 
@@ -152,14 +155,35 @@ def main() -> None:
                         help="Directory containing best.sei.model.pth.tar and target.sei.names")
     parser.add_argument("--test", action="store_true", help="Evaluate the selected checkpoint on chr8/9")
     args = parser.parse_args()
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    device = choose_device(args.device)
+    if world_size == 1:
+        run(args, device, rank=0, world_size=1)
+        return
+    if device.type == "cuda":
+        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+        torch.cuda.set_device(device)
+    elif device.type != "cpu":
+        parser.error("Distributed training supports CUDA and CPU")
+    dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+    try:
+        run(args, device, rank=dist.get_rank(), world_size=world_size)
+    finally:
+        dist.destroy_process_group()
+
+
+def run(args: argparse.Namespace, device: torch.device, rank: int, world_size: int) -> None:
     config = load_config(args.config)
+    if config["batch_size"] % world_size:
+        raise ValueError("Global batch size must be divisible by the number of ranks")
+    local_batch = config["batch_size"] // world_size
+    primary = rank == 0
     if args.seed is not None:
         config["seed"] = args.seed
     if args.sei_data_dir is not None:
         config["sei_data_dir"] = str(args.sei_data_dir.resolve())
     seed_all(int(config["seed"]))
-    device = choose_device(args.device)
-    rng = torch.Generator(device=device).manual_seed(int(config["seed"]) + 1000)
+    rng = torch.Generator(device=device).manual_seed(int(config["seed"]) + 1000 + rank)
     model = PromoterRMGM(config, device)
     warmup_path = args.denoiser_init or args.generator_init
     if warmup_path:
@@ -197,10 +221,25 @@ def main() -> None:
         best_score = state["best_score"]
         # map_location=device also moves RNG byte tensors to CUDA, but both
         # Generator.set_state and torch.set_rng_state require CPU byte tensors.
-        rng.set_state(state["rng"].cpu())
+        rank_rng = state.get("rank_rng")
+        if (len(rank_rng) if rank_rng is not None else 1) != world_size:
+            raise ValueError("Resume requires the same number of training ranks as the checkpoint")
+        rng.set_state((state["rng"] if rank_rng is None else rank_rng[rank]).cpu())
         torch.set_rng_state(state["torch_rng"].cpu())
         np.random.set_state(state["numpy_rng"])
         random.setstate(state["python_rng"])
+    if world_size > 1:
+        model.enable_ddp()
+
+    def checkpoint(name: str, epoch: int, next_batch: int) -> None:
+        rank_rng = None
+        if world_size > 1:
+            rank_rng = [None] * world_size if primary else None
+            dist.gather_object(rng.get_state(), rank_rng, dst=0)
+        if primary:
+            save_checkpoint(args.output / name, model, epoch, next_batch, config, rng,
+                            best_score, rank_rng)
+
     metadata = {
         "config": config,
         "generator_init": str(args.generator_init) if args.generator_init else None,
@@ -209,15 +248,18 @@ def main() -> None:
         "data_manifest": manifest,
         "git_commit": git_commit(),
         "device": str(device),
+        "world_size": world_size,
+        "batch_size_per_rank": local_batch,
     }
-    (args.output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    valid_loader = make_loader(args.data, "valid", config)
+    if primary:
+        (args.output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        valid_loader = make_loader(args.data, "valid", {**config, "batch_size": local_batch})
     sei = None
-    if args.eval_sei:
+    if primary and args.eval_sei:
         sei = KGDMSeiMetric(Path(config["sei_data_dir"]), ROOT / "external/kgdm-author/dna")
-    started = time.monotonic()
-    with (args.output / "history.jsonl").open("a") as history:
-        if args.denoiser_init:
+    history_file = (args.output / "history.jsonl").open("a") if primary else nullcontext()
+    with history_file as history:
+        if primary and args.denoiser_init:
             initial_rng = torch.Generator(device=device).manual_seed(int(config["seed"]) + 2000)
             metrics = evaluate(model, valid_loader, initial_rng, sei,
                                max_examples=args.max_valid_examples,
@@ -228,24 +270,30 @@ def main() -> None:
             history.write(json.dumps(event) + "\n")
             history.flush()
             print(event, flush=True)
+        if world_size > 1:
+            dist.barrier()
+        started = time.monotonic()
         for epoch in range(start_epoch, int(config["epochs"])):
             train_loader = make_loader(args.data, "train", config, epoch)
             for batch_index, (labels, signal) in enumerate(train_loader):
                 if epoch == start_epoch and batch_index < start_batch:
                     continue
-                result = model.update(labels, signal, rng)
-                if model.iteration % int(config.get("log_every", 50)) == 0:
+                # Every rank sees the same shuffled global batch and trains on
+                # its own disjoint slice, preserving the original epoch size.
+                batch_slice = slice(rank * local_batch, (rank + 1) * local_batch)
+                result = model.update(labels[batch_slice], signal[batch_slice], rng)
+                if primary and model.iteration % int(config.get("log_every", 50)) == 0:
                     event = {"epoch": epoch, "step": model.iteration, "seconds": time.monotonic() - started, **result}
                     history.write(json.dumps(event) + "\n")
                     history.flush()
                     print(event, flush=True)
                 if model.iteration % int(config.get("checkpoint_every_steps", 1000)) == 0:
-                    save_checkpoint(args.output / "last.pt", model, epoch, batch_index + 1,
-                                    config, rng, best_score)
+                    checkpoint("last.pt", epoch, batch_index + 1)
                 if args.max_steps and model.iteration >= args.max_steps:
                     break
             # The holdout is consulted for checkpoint selection; test remains sealed.
-            if epoch % int(config.get("eval_every_epochs", 1)) == 0 or args.max_steps:
+            selected_names = []
+            if primary and (epoch % int(config.get("eval_every_epochs", 1)) == 0 or args.max_steps):
                 metrics = evaluate(model, valid_loader, rng, sei,
                                    max_examples=args.max_valid_examples,
                                    sei_batch_size=int(config.get("sei_batch_size", 1)))
@@ -256,15 +304,19 @@ def main() -> None:
                 score = -metrics["sei_h3k4me3_mse"] if sei else metrics["kmer_pearson"]
                 if score > best_score:
                     best_score = score
-                    save_checkpoint(args.output / "best.pt", model, epoch + 1, 0, config, rng, best_score)
+                    selected_names.append("best.pt")
                 if metrics["kmer_pearson"] > best_kmer_score:
                     best_kmer_score = metrics["kmer_pearson"]
-                    save_checkpoint(args.output / "best_kmer.pt", model, epoch + 1, 0,
-                                    config, rng, best_score)
-            save_checkpoint(args.output / "last.pt", model, epoch + 1, 0, config, rng, best_score)
+                    selected_names.append("best_kmer.pt")
+            if world_size > 1:
+                selection = [selected_names]
+                dist.broadcast_object_list(selection, src=0)
+                selected_names = selection[0]
+            for name in [*selected_names, "last.pt"]:
+                checkpoint(name, epoch + 1, 0)
             if args.max_steps and model.iteration >= args.max_steps:
                 break
-    if args.test:
+    if primary and args.test:
         selected = torch.load(args.output / "best.pt", map_location=device, weights_only=False)
         model.load_state_dict(selected["method"])
         test_rng = torch.Generator(device=device).manual_seed(int(config["seed"]) + 2000)

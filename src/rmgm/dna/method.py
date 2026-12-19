@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import torch
+from torch.nn.parallel import DistributedDataParallel
 
 from .geometry import critic_orthant_jitter, mean_inner, path, target_sphere
 from .networks import Critic, Generator
@@ -23,6 +24,17 @@ class PromoterRMGM:
         self.iteration = 0
         self.generator_updates = 0
         self.critic_updates = 0
+        self.generator_ddp = None
+        self.critic_ddp = None
+
+    def enable_ddp(self) -> None:
+        device_ids = [self.device.index] if self.device.type == "cuda" else None
+        self.generator_ddp = DistributedDataParallel(
+            self.generator, device_ids=device_ids, broadcast_buffers=False,
+            gradient_as_bucket_view=True)
+        self.critic_ddp = DistributedDataParallel(
+            self.critic, device_ids=device_ids, broadcast_buffers=False,
+            gradient_as_bucket_view=True)
 
     @torch.no_grad()
     def initialize_from_denoiser(self, weights: dict[str, torch.Tensor]) -> None:
@@ -45,7 +57,10 @@ class PromoterRMGM:
     def observation(self, labels: torch.Tensor, signal: torch.Tensor, rng: torch.Generator,
                     critic_noise: bool = False):
         noise = torch.randn((*labels.shape, 4), device=self.device, generator=rng)
-        x0 = self.generator(noise, signal)
+        generator = self.generator
+        if self.generator_ddp is not None and torch.is_grad_enabled():
+            generator = self.generator_ddp
+        x0 = generator(noise, signal)
         target = target_sphere(labels).to(self.device)
         t = torch.rand((len(labels), 1, 1), device=self.device, generator=rng) * 0.5
         hidden = torch.randint(0, 2, (len(labels), 1, 1), device=self.device, generator=rng)
@@ -66,7 +81,8 @@ class PromoterRMGM:
             with torch.no_grad():
                 t, x, velocity = self.observation(labels, signal, rng, critic_noise=True)
             self.opt_c.zero_grad(set_to_none=True)
-            residual = self.critic(t, x, signal) - velocity
+            critic = self.critic_ddp if self.critic_ddp is not None else self.critic
+            residual = critic(t, x, signal) - velocity
             critic_loss = mean_inner(residual, residual)
             if not torch.isfinite(critic_loss):
                 raise FloatingPointError(f"Non-finite critic loss at step {self.iteration}")
@@ -102,6 +118,11 @@ class PromoterRMGM:
             self.generator_updates += 1
             result.update(generator_loss=float(generator_loss.detach()), generator_updated=True)
         self.iteration += 1
+        if self.generator_ddp is not None:
+            keys = [key for key in ("critic_loss", "generator_loss") if key in result]
+            losses = torch.tensor([result[key] for key in keys], device=self.device)
+            torch.distributed.all_reduce(losses)
+            result.update(zip(keys, (losses / torch.distributed.get_world_size()).tolist()))
         return result
 
     @torch.no_grad()

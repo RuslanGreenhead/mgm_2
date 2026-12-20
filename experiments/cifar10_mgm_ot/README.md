@@ -177,6 +177,36 @@ sbatch -A hpc-3058 -p gpu-b200 -c 4 --mem=48G --gres=gpu:2 -t 02:00:00 \
   "$MGM_JOB" fid --gpus 2 --network /absolute/path/to/network-snapshot.pkl
 ```
 
+### Short exact-OT pilot
+
+With an author checkpoint at `$MGM_ROOT/warmup/network-snapshot-050176.pkl`, a
+0.75 Mimg run covers 15 training-set passes. Set a 25 kimg tick and ten ticks
+between snapshots. The upstream early-snapshot schedule then evaluates FID-50K
+and saves fixed-noise image grids at about 250, 500, and 750 kimg. State dumps
+at the same intervals allow a job to resume. The final 50 k generated images
+use the same upstream FID implementation as a full run.
+
+```bash
+sbatch -A hpc-3058 -p gpu-b200 -c 4 --mem=48G --gres=gpu:2 -t 04:00:00 \
+  -J mgm-exact-pilot -o "$MGM_ROOT/logs/mgm-exact-pilot-%j.out" \
+  "$MGM_JOB" train exact-1to1 --gpus 2 \
+  --checkpoint "$MGM_ROOT/warmup/network-snapshot-050176.pkl" \
+  --duration-mimg 0.75 --tick-kimg 25 --snapshot-ticks 10 --state-dump-ticks 10
+```
+
+The author's `stats.jsonl` and `metric-fid50k_full.jsonl` remain the source
+records. Run the compact reporter whenever needed, or use `--follow` in a
+separate login session to refresh `progress.csv` during training:
+
+```bash
+python experiments/cifar10_mgm_ot/report.py \
+  "$MGM_ROOT/runs/exact-1to1-seed565548478" --follow
+```
+
+Its `epochs` column divides kimg by 50 because CIFAR-10 has 50,000 training
+images. FID is populated only at completed snapshot evaluations. Loss columns
+contain each tick's training means, not held-out losses.
+
 ## Pairing details
 
 At each critic or generator optimizer update, the OT variants gather detached

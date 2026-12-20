@@ -134,6 +134,14 @@ def main() -> None:
     training.add_argument("--checkpoint", type=Path, help="Default: shared final warmup snapshot")
     training.add_argument("--resume", action="store_true")
     training.add_argument("--smoke", action="store_true", help="Run four joint iterations without FID")
+    training.add_argument("--duration-mimg", type=float, default=SPEC["duration_mimg"],
+                          help="MGM training duration in millions of images")
+    training.add_argument("--tick-kimg", type=int, default=10,
+                          help="Progress reporting interval in thousands of images")
+    training.add_argument("--snapshot-ticks", type=int, default=50,
+                          help="Snapshot and FID interval in progress ticks")
+    training.add_argument("--state-dump-ticks", type=int, default=500,
+                          help="Resumable state interval in progress ticks")
     evaluation = sub.add_parser("fid", help="Evaluate a snapshot using the authors' FID-50K code")
     evaluation.add_argument("--network", type=Path, required=True)
     evaluation.add_argument("--gpus", type=int, default=2)
@@ -217,12 +225,15 @@ def main() -> None:
         parser.error("GPU count must divide the global batch")
     if args.smoke and args.resume:
         parser.error("--smoke and --resume cannot be combined")
+    if (args.duration_mimg <= 0 or args.tick_kimg < 1 or args.snapshot_ticks < 1
+            or args.state_dump_ticks < 1):
+        parser.error("Duration and reporting intervals must be positive")
     checkpoint = args.checkpoint.resolve() if args.checkpoint else warmup_snapshot
     if args.checkpoint or not args.smoke:
         require_file(checkpoint)
     mode = "smoke" if args.smoke else "runs"
     output = root / mode / f"{args.recipe}-seed{args.seed}"
-    duration = 0.001 if args.smoke else SPEC["duration_mimg"]
+    duration = 0.001 if args.smoke else args.duration_mimg
     checkout = PATCHED if args.smoke or recipe["checkout"] == "ot" else AUTHOR
     require_file(checkout / "train.py")
     if checkout == PATCHED:
@@ -232,6 +243,8 @@ def main() -> None:
         f"--seed={args.seed}", f"--batch={SPEC['batch']}", f"--duration={duration}",
         f"--critic-steps-per-g={recipe['critic_steps']}", f"--noise={SPEC['noise']}",
         "--noise-on-generator=false", "--interpolant=linear",
+        f"--tick={args.tick_kimg}", f"--snap={args.snapshot_ticks}",
+        f"--dump={args.state_dump_ticks}",
     ]
     if checkout == PATCHED:
         command.append(f"--pairing={recipe['pairing']}")

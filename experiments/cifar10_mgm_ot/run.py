@@ -28,11 +28,23 @@ def launcher(gpus: int) -> list[str]:
             f"--nproc-per-node={gpus}"]
 
 
-def execute(command: list[str], checkout: Path, env: dict[str, str]) -> None:
+def execute(command: list[str], checkout: Path, env: dict[str, str],
+            progress_dir: Path | None = None) -> None:
     if not (checkout / "train.py").is_file():
         raise ValueError("Run experiments/cifar10_mgm_ot/setup.sh first")
     print("Launching:", shlex.join(command), flush=True)
-    subprocess.run(command, cwd=checkout, env=env, check=True)
+    if progress_dir is None:
+        subprocess.run(command, cwd=checkout, env=env, check=True)
+        return
+    reporter = [sys.executable, str(HERE / "report.py"), str(progress_dir),
+                "--follow", "--interval", "10"]
+    monitor = subprocess.Popen(reporter, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(command, cwd=checkout, env=env, check=True)
+    finally:
+        monitor.terminate()
+        monitor.wait()
+        subprocess.run(reporter[:-3], check=True)
 
 
 def record_launch(output: Path, metadata: dict, resume: bool) -> None:
@@ -264,7 +276,7 @@ def main() -> None:
     else:
         command_with_resume = command
     record_launch(output, metadata, args.resume)
-    execute(command_with_resume, checkout, env)
+    execute(command_with_resume, checkout, env, progress_dir=output)
 
 
 if __name__ == "__main__":

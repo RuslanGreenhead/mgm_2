@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 from pathlib import Path
 import time
-
-
-FIELDS = ("kimg", "epochs", "critic_loss", "generator_loss", "fid50k_full", "gpu_mem_gib")
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -52,31 +48,40 @@ def progress_rows(run_dir: Path) -> list[dict]:
     return rows
 
 
-def write_csv(path: Path, rows: list[dict]) -> None:
+def display(value: float | str) -> str:
+    return f"{value:.5g}" if isinstance(value, (float, int)) else "-"
+
+
+def write_log(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".partial")
-    with temporary.open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
+    with temporary.open("w") as stream:
+        stream.write(f"{'kimg':>8} {'passes':>8} {'critic':>12} {'generator':>12} "
+                     f"{'FID-50K':>12} {'GPU GiB':>9}\n")
+        for row in rows:
+            stream.write(f"{row['kimg']:8.1f} {row['epochs']:8.2f} "
+                         f"{display(row['critic_loss']):>12} "
+                         f"{display(row['generator_loss']):>12} "
+                         f"{display(row['fid50k_full']):>12} "
+                         f"{display(row['gpu_mem_gib']):>9}\n")
     temporary.replace(path)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_dir", type=Path)
-    parser.add_argument("--output", type=Path, help="Defaults to RUN_DIR/progress.csv")
+    parser.add_argument("--output", type=Path, help="Defaults to RUN_DIR/progress.log")
     parser.add_argument("--follow", action="store_true", help="Refresh until interrupted")
     parser.add_argument("--interval", type=int, default=30, help="Seconds between refreshes")
     args = parser.parse_args()
     if args.interval < 1:
         parser.error("--interval must be positive")
-    output = args.output or args.run_dir / "progress.csv"
+    output = args.output or args.run_dir / "progress.log"
     last_reported = None
     try:
         while True:
             rows = progress_rows(args.run_dir)
-            write_csv(output, rows)
+            write_log(output, rows)
             if rows and rows[-1] != last_reported:
                 latest = rows[-1]
                 print(f"{latest['kimg']:g} kimg ({latest['epochs']:g} epochs) "

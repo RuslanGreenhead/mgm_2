@@ -194,18 +194,19 @@ sbatch -A hpc-3058 -p gpu-b200 -c 4 --mem=48G --gres=gpu:2 -t 04:00:00 \
   --duration-mimg 0.75 --tick-kimg 25 --snapshot-ticks 10 --state-dump-ticks 10
 ```
 
-The author's `stats.jsonl` and `metric-fid50k_full.jsonl` remain the source
-records. Run the compact reporter whenever needed, or use `--follow` in a
-separate login session to refresh `progress.csv` during training:
+The author’s `stats.jsonl` and `metric-fid50k_full.jsonl` remain the source
+records. The launcher automatically refreshes a plain-text `progress.log`
+during training. Read its latest entries from a login terminal:
 
 ```bash
-python experiments/cifar10_mgm_ot/report.py \
-  "$MGM_ROOT/runs/exact-1to1-seed565548478" --follow
+tail -n 20 "$MGM_ROOT/runs/exact-1to1-seed565548478/progress.log"
 ```
 
-Its `epochs` column divides kimg by 50 because CIFAR-10 has 50,000 training
-images. FID is populated only at completed snapshot evaluations. Loss columns
-contain each tick's training means, not held-out losses.
+The `passes` column divides kimg by 50 because CIFAR-10 has 50,000 training
+images. Each joint update uses a fresh batch for the critic and generator, so
+15 counted passes consume about 30 dataset batches. FID is populated only at
+completed snapshot evaluations. Loss columns contain each tick’s training
+means, not held-out losses.
 
 ## Pairing details
 

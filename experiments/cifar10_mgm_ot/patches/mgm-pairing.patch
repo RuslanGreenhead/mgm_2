@@ -1,0 +1,106 @@
+diff --git a/train.py b/train.py
+index b254c8c..a8999e7 100644
+--- a/train.py
++++ b/train.py
+@@ -85,6 +85,10 @@ def check_checkpoint_codebase(path, expected):
+ @click.option('--t-max',              help='Upper bound of t ~ U[t_min, t_max]; t_min = t_max = 0.5 is midpoint-only training', metavar='FLOAT', type=click.FloatRange(min=0, max=0.5), default=0.5, show_default=True)
+ @click.option('--interpolant',        help='Deterministic interpolant', type=click.Choice(['linear', 'trigonometric']), default='linear', show_default=True)
+ @click.option('--critic-steps-per-g', help='Critic updates per generator update', metavar='INT', type=click.IntRange(min=1), default=1, show_default=True)
++@click.option('--pairing',            type=click.Choice(['independent', 'exact', 'sinkhorn']), default='independent', show_default=True)
++@click.option('--ot-epsilon',         help='Sinkhorn regularization in mean squared pixel units', type=click.FloatRange(min=0, min_open=True), default=0.05, show_default=True)
++@click.option('--ot-iterations',      help='Maximum number of Sinkhorn iterations', type=click.IntRange(min=1), default=500, show_default=True)
++@click.option('--skip-fid',           help='Skip evaluation for CIFAR-10 smoke runs', is_flag=True)
+ @click.option('--seed',               help='Random seed', metavar='INT', type=int, default=0, show_default=True)
+ @click.option('--workers',            help='DataLoader worker processes', metavar='INT', type=click.IntRange(min=1), default=1, show_default=True)
+ @click.option('--tick',               help='How often to print progress', metavar='KIMG', type=click.IntRange(min=1), default=10, show_default=True)
+@@ -93,7 +97,7 @@ def check_checkpoint_codebase(path, expected):
+ @click.option('--dry-run',            help='Print training options and exit', is_flag=True)
+ def main(preset, data, outdir, checkpoint, random_init, resume, data_stat, duration, batch, batch_gpu,
+          noise, noise_on_generator, t_min, t_max, interpolant, critic_steps_per_g,
+-         seed, workers, tick, snap, dump, dry_run):
++         pairing, ot_epsilon, ot_iterations, skip_fid, seed, workers, tick, snap, dump, dry_run):
+     """Train a one-step MGM generator on CIFAR-10, ImageNet 64x64 or ImageNet 512x512.
+ 
+     \b
+@@ -130,6 +134,10 @@ def main(preset, data, outdir, checkpoint, random_init, resume, data_stat, durat
+     if batch % dist.get_world_size():
+         raise click.ClickException(f'--batch={batch} is not divisible by the number of GPUs ({dist.get_world_size()})')
+     per_gpu = batch // dist.get_world_size()
++    if (pairing != 'independent' or skip_fid) and preset != 'cifar10':
++        raise click.ClickException('OT pairing and smoke evaluation options require --preset=cifar10')
++    if pairing != 'independent' and batch_gpu is not None and batch_gpu < per_gpu:
++        raise click.ClickException('Global OT requires the full batch per GPU in one forward pass')
+     if batch_gpu is not None and batch_gpu < per_gpu and per_gpu % batch_gpu:
+         raise click.ClickException(f'--batch-gpu={batch_gpu} must divide the batch per GPU ({per_gpu})')
+     if checkpoint is not None and resume is None:
+@@ -157,7 +165,7 @@ def main(preset, data, outdir, checkpoint, random_init, resume, data_stat, durat
+     c.snapshot_ticks = snap
+     c.state_dump_ticks = dump
+     c.init_sigma = 2.5
+-    c.metrics = ['fid50k_full']
++    c.metrics = [] if skip_fid else ['fid50k_full']
+     c.data_stat = data_stat or paper['data_stat']
+     c.detector_url = FID_DETECTOR
+     c.loss_scaling = 1
+@@ -165,6 +173,9 @@ def main(preset, data, outdir, checkpoint, random_init, resume, data_stat, durat
+     c.ema_beta = 0.999
+     c.ema_halflife_kimg = paper['ema_halflife_kimg']
+     c.critic_steps_per_G = critic_steps_per_g
++    c.pairing = pairing
++    c.ot_epsilon = ot_epsilon
++    c.ot_iterations = ot_iterations
+     c.save_best_and_last = (codebase == 'edm2')
+     c.loss_kwargs = dnnlib.EasyDict(
+         class_name='training.midpoint_loss.MidpointStochasticLoss',
+diff --git a/training/unified_training_loop.py b/training/unified_training_loop.py
+index 70c75ef..edbc44f 100644
+--- a/training/unified_training_loop.py
++++ b/training/unified_training_loop.py
+@@ -232,6 +232,9 @@ def training_loop(
+     loss_scaling        = 1,            # Loss scaling factor of the critic loss.
+     loss_scaling_G      = 100,          # Loss scaling factor of the generator loss.
+     critic_steps_per_G  = 1,            # Critic updates per generator update.
++    pairing             = 'independent',
++    ot_epsilon          = 0.05,
++    ot_iterations       = 500,
+     init_sigma          = 2.5,          # Noise level of the one-step generator G(z) = D(init_sigma z, init_sigma).
+     kimg_per_tick       = 10,           # Interval of progress prints.
+     snapshot_ticks      = 50,           # How often to save network snapshots and evaluate FID, None = disable.
+@@ -271,6 +274,14 @@ def training_loop(
+         batch_gpu = batch_gpu_total
+     num_accumulation_rounds = batch_gpu_total // batch_gpu
+     assert batch_size == batch_gpu * num_accumulation_rounds * dist.get_world_size()
++    couple = None
++    if pairing != 'independent':
++        if is_edm2 or num_accumulation_rounds != 1:
++            raise ValueError('Global pixel-space OT requires one full batch per rank')
++        from training.ot_coupling import pair_real_images
++        couple = pair_real_images
++    # Include the resume position and optimizer update in each private EOT draw.
++    pairing_step = (int(seed) << 32) + (resume_kimg * 1000 // batch_size) * (critic_steps_per_G + 1)
+     cur_nimg = resume_kimg * 1000
+ 
+     # Load dataset. Every iteration draws critic_steps_per_G + 1 batches (critic steps plus
+@@ -421,6 +432,10 @@ def training_loop(
+                     with torch.no_grad():
+                         y_neg = sid_sampler(G_ddp, latents=z, class_labels=labels, init_sigma=init_sigma)
+ 
++                if couple is not None:
++                    y_pos = couple(y_pos, y_neg, pairing, epsilon=ot_epsilon,
++                                   iterations=ot_iterations, seed=pairing_step)
++                    pairing_step += 1
+                 with misc.ddp_sync(critic_ddp, (round_idx == num_accumulation_rounds - 1)):
+                     loss, info = loss_fn(critic=critic_ddp, images_pos=y_pos, images_neg=y_neg, labels=labels)
+                     loss.sum().mul(loss_scaling / batch_gpu_total).backward()
+@@ -447,6 +462,11 @@ def training_loop(
+ 
+             with misc.ddp_sync(G_ddp, (round_idx == num_accumulation_rounds - 1)):
+                 y_neg = sid_sampler(G_ddp, latents=z, class_labels=labels, init_sigma=init_sigma)
++                if couple is not None:
++                    # Only selection is detached. The generator loss still sees live y_neg.
++                    y_pos = couple(y_pos, y_neg, pairing, epsilon=ot_epsilon,
++                                   iterations=ot_iterations, seed=pairing_step)
++                    pairing_step += 1
+                 with misc.ddp_sync(critic_ddp, False):
+                     loss, info = loss_fn.generator_loss(critic=critic_ddp, images_pos=y_pos, images_neg=y_neg, labels=labels)
+                 loss.sum().mul(loss_scaling_G / batch_gpu_total).backward()

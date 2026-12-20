@@ -1,0 +1,17 @@
+{
+  "seed": 565548478,
+  "duration_mimg": 20,
+  "batch": 256,
+  "noise": 0.01,
+  "warmup_kimg": 50000,
+  "warmup_seed": 0,
+  "recipes": {
+    "author-1to1": {"critic_steps": 1, "pairing": "independent", "checkout": "author"},
+    "author-2to1": {"critic_steps": 2, "pairing": "independent", "checkout": "author"},
+    "exact-1to1": {"critic_steps": 1, "pairing": "exact", "checkout": "ot"},
+    "sinkhorn-1to1": {
+      "critic_steps": 1, "pairing": "sinkhorn", "checkout": "ot",
+      "epsilon": 0.05, "iterations": 500
+    }
+  }
+}

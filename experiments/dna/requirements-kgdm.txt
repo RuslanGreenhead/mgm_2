@@ -1,0 +1,3 @@
+# KGDM's prepared-array runner needs no genome readers on compute nodes.
+PyYAML>=6.0,<7
+# Install PyTorch, NumPy, SciPy, pandas and Sei requirements as for R-MGM.

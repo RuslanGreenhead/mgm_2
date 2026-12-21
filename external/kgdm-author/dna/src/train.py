@@ -22,14 +22,18 @@ test. See the README for the objective and the reported numbers.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import random
+import subprocess
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+from rmgm.dna.data import verify_prepared
 
 from src.data.dataset import PromoterDataset
 from src.data.cluster_sampler import CoherentBatchSampler
@@ -112,6 +116,12 @@ class EMA:
 # ------------------------------- eval --------------------------------
 
 @torch.no_grad()
+def sei_profiles(sei, sequences, batch_size=1):
+    """Bound Sei memory independently of the generator evaluation batch."""
+    return np.concatenate([sei.get_sei_profile(chunk)
+                           for chunk in sequences.split(batch_size)])
+
+
 def evaluate(backbone, ds, sei, device, val_batch, num_workers):
     """Sample on the split's real conditioning signals; pooled 6-mer correlation,
     per-position accuracy, pairwise Hamming, Sei-MSE (paired vs permuted floor)
@@ -143,8 +153,8 @@ def evaluate(backbone, ds, sei, device, val_batch, num_workers):
         pos_acc_sum += float((idx == seq.argmax(-1)).float().sum())
         pos_n += B * L
         if sei is not None:
-            gen_prof_all.append(sei.get_sei_profile(samp))
-            real_prof_all.append(sei.get_sei_profile(seq))
+            gen_prof_all.append(sei_profiles(sei, samp))
+            real_prof_all.append(sei_profiles(sei, seq))
 
     gen_labels = np.concatenate(gen_labels_all, 0)
     gt_labels = np.concatenate(gt_labels_all, 0)
@@ -204,13 +214,26 @@ def run(cfg):
     CLI overrides."""
     seed_everything(cfg.seed, strict=cfg.strict_determinism)
 
-    run_dir = make_run_dir(cfg.logs_root, cfg.run_name)
+    manifest = verify_prepared(cfg.data_dir)
+    run_dir = Path(cfg.resume).resolve().parent if cfg.resume else make_run_dir(cfg.logs_root, cfg.run_name)
     log = setup_logger(run_dir / "run.log")
     metrics = JsonlWriter(run_dir / "metrics.jsonl")
     evals = JsonlWriter(run_dir / "eval.jsonl")
     test_evals = JsonlWriter(run_dir / "test_eval.jsonl")
     log.info(f"run_dir = {run_dir}")
     log.info(f"cfg     = {vars(cfg)}")
+    if not cfg.resume:
+        code_commit = os.environ.get("KGDM_GIT_COMMIT")
+        if not code_commit:
+            try:
+                code_commit = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                    check=True).stdout.strip()
+            except (OSError, subprocess.CalledProcessError):
+                code_commit = None
+        (run_dir / "run.json").write_text(json.dumps({"config": vars(cfg),
+            "data_manifest": manifest, "git_commit": code_commit},
+            indent=2, default=str) + "\n")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log.info(f"device  = {device}")
@@ -234,7 +257,8 @@ def run(cfg):
         log.info(f"temps={temps}  dist_norm={cfg.dist_norm}  simplex={cfg.simplex}  "
                  f"sphere={cfg.sphere}  grad_form={cfg.grad_form}")
 
-    train_ds = PromoterDataset(data_dir=cfg.data_dir, split="train", rand_offset=1)
+    train_ds = PromoterDataset(data_dir=cfg.data_dir, split="train", rand_offset=1,
+                               seed=cfg.seed)
     val_ds = PromoterDataset(data_dir=cfg.data_dir, split="valid", rand_offset=0)
     test_ds = PromoterDataset(data_dir=cfg.data_dir, split="test", rand_offset=0)
     log.info(f"train = {len(train_ds):,}   val = {len(val_ds):,}   test = {len(test_ds):,}")
@@ -265,25 +289,32 @@ def run(cfg):
         p.requires_grad_(False)
     log.info(f"ema     = decay {cfg.ema_decay}")
 
-    log.info("loading Sei...")
-    sei = SeiEval(data_dir=cfg.data_dir)
-    seq0, _ = next(iter(DataLoader(val_ds, batch_size=4, num_workers=0)))
-    _ = sei.get_sei_profile(seq0.to(device).float())
-    log.info("Sei loaded")
+    sei = None
+    if not cfg.skip_sei:
+        log.info("loading Sei...")
+        sei = SeiEval(data_dir=cfg.sei_data_dir or cfg.data_dir)
+        seq0, _ = next(iter(DataLoader(val_ds, batch_size=4, num_workers=0)))
+        _ = sei.get_sei_profile(seq0.to(device).float())
+        log.info("Sei loaded")
 
     # Coherent (activity-stratified) batches: precompute a per-example Sei
     # H3K4me3-activity scalar once, then sample each batch from a tau-softmax
     # neighborhood around a random anchor. The drift/generator are unchanged --
     # only batch composition differs.
-    if cfg.sei_batch_tau > 0:
+    if cfg.sei_batch_tau > 0 and sei is not None:
         log.info(f"precomputing coherent-batch key [sei-activity] (tau={cfg.sei_batch_tau})...")
-        key_chunks = []
-        pre_loader = DataLoader(train_ds, batch_size=128, shuffle=False, num_workers=0)
-        for bseq, _bsig in pre_loader:
-            k = torch.as_tensor(sei.get_sei_profile(bseq.to(device).float()),
-                                dtype=torch.float32)
-            key_chunks.append(k)
-        key_bank = torch.cat(key_chunks)
+        key_path = run_dir / "sei_activity.pt"
+        if key_path.exists():
+            key_bank = torch.load(key_path, map_location="cpu", weights_only=True)
+        else:
+            key_chunks = []
+            pre_loader = DataLoader(train_ds, batch_size=1, shuffle=False, num_workers=0)
+            for bseq, _bsig in pre_loader:
+                k = torch.as_tensor(sei_profiles(sei, bseq.to(device).float()),
+                                    dtype=torch.float32)
+                key_chunks.append(k)
+            key_bank = torch.cat(key_chunks)
+            torch.save(key_bank, key_path)
         sampler = CoherentBatchSampler(key_bank, cfg.batch,
                                        tau=cfg.sei_batch_tau, seed=cfg.seed)
         train_loader = DataLoader(
@@ -296,12 +327,18 @@ def run(cfg):
     steps_per_epoch = len(train_loader)
     log.info(f"steps/epoch = {steps_per_epoch}  total = {steps_per_epoch*cfg.epochs:,}")
 
-    import wandb
-    run_name = cfg.wandb_run_name or run_dir.name
-    wandb_run = wandb.init(project=cfg.wandb_project, entity=cfg.wandb_entity,
-                           name=run_name, dir=str(run_dir),
-                           mode=cfg.wandb_mode, config=vars(cfg))
-    log.info(f"wandb   = {cfg.wandb_mode}  {cfg.wandb_project}/{run_name}")
+    if cfg.wandb_mode == "disabled":
+        class LocalRun:
+            summary = {}
+            def log(self, *_args, **_kwargs): pass
+            def finish(self): pass
+        wandb_run = LocalRun()
+    else:
+        import wandb
+        run_name = cfg.wandb_run_name or run_dir.name
+        wandb_run = wandb.init(project=cfg.wandb_project, entity=cfg.wandb_entity,
+                               name=run_name, dir=str(run_dir),
+                               mode=cfg.wandb_mode, config=vars(cfg))
 
     def do_eval(epoch, step):
         ema.copy_to(ema_backbone)
@@ -333,10 +370,11 @@ def run(cfg):
             "score_epoch": 0, "sei_epoch": 0, "kmer_epoch": 0}
     best_state, best_sei_state, best_kmer_state = {}, {}, {}
 
-    def _snap(dst):
+    def _snap(dst, filename):
         dst.clear()
         dst.update({k: v.detach().cpu().clone()
                     for k, v in ema_backbone.state_dict().items()})
+        torch.save(dst, run_dir / filename)
 
     def do_test_eval(epoch, step, tag):
         """Test-set (chr8/9) eval -- REPORTING ONLY, never used for selection.
@@ -358,13 +396,13 @@ def run(cfg):
             best["sei_epoch"] = e["epoch"]
             wandb_run.summary["best_val_sei_mse"] = best["sei"]
             wandb_run.summary["best_sei_epoch"] = e["epoch"]
-            _snap(best_sei_state)
+            _snap(best_sei_state, "best_sei.pt")
         if e["epoch"] > cfg.best_kmer_min_epoch and e["val_kmer_corr"] > best["kmer"]:
             best["kmer"] = e["val_kmer_corr"]
             best["kmer_epoch"] = e["epoch"]
             wandb_run.summary["best_kmer_corr"] = best["kmer"]
             wandb_run.summary["best_kmer_epoch"] = e["epoch"]
-            _snap(best_kmer_state)
+            _snap(best_kmer_state, "best_kmer.pt")
         if e.get("val_paper_score", float("-inf")) > best["score"]:
             best["score"] = e["val_paper_score"]
             best["score_epoch"] = e["epoch"]
@@ -373,16 +411,65 @@ def run(cfg):
             wandb_run.summary["kmer_at_best_score"] = e["val_kmer_corr"]
             wandb_run.summary["sei_at_best_score"] = e.get("val_sei_mse")
             wandb_run.summary["sei_ratio_at_best_score"] = e.get("val_sei_ratio")
-            _snap(best_state)
+            _snap(best_state, "best_score.pt")
 
     global_step = 0
+    start_epoch, start_batch = 1, 0
+    if cfg.resume:
+        state = torch.load(cfg.resume, map_location="cpu", weights_only=False)
+        for field in ("seed", "batch", "sphere", "simplex", "spectral", "grad_form",
+                      "t_list", "sei_batch_tau"):
+            if state["config"][field] != getattr(cfg, field):
+                raise ValueError(f"Cannot change {field} when resuming KGDM")
+        backbone.load_state_dict(state["backbone"])
+        ema.shadow = state["ema"]
+        opt.load_state_dict(state["optimizer"])
+        sched.load_state_dict(state["scheduler"])
+        best = state["best"]
+        global_step = state["global_step"]
+        start_epoch = state["next_epoch"]
+        start_batch = state.get("next_batch", 0)
+        torch.set_rng_state(state["torch_rng"])
+        if device.type == "cuda":
+            torch.cuda.set_rng_state(state["cuda_rng"], device)
+        np.random.set_state(state["numpy_rng"])
+        random.setstate(state["python_rng"])
+        for filename, dst in (("best_score.pt", best_state),
+                              ("best_sei.pt", best_sei_state),
+                              ("best_kmer.pt", best_kmer_state)):
+            path = run_dir / filename
+            if path.exists():
+                dst.update(torch.load(path, map_location="cpu", weights_only=True))
+
+    def save_last(next_epoch, next_batch=0):
+        state = {"config": vars(cfg), "backbone": backbone.state_dict(),
+                 "ema": ema.shadow, "optimizer": opt.state_dict(),
+                 "scheduler": sched.state_dict(), "best": best,
+                 "global_step": global_step, "next_epoch": next_epoch,
+                 "next_batch": next_batch,
+                 "torch_rng": torch.get_rng_state(),
+                 "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                 "numpy_rng": np.random.get_state(), "python_rng": random.getstate()}
+        staging = run_dir / "last.pt.tmp"
+        torch.save(state, staging)
+        os.replace(staging, run_dir / "last.pt")
+
     t0 = time.time()
-    do_eval(0, 0)
+    if not cfg.resume:
+        do_eval(0, 0)
 
     try:
-        for epoch in range(1, cfg.epochs + 1):
+        for epoch in range(start_epoch, cfg.epochs + 1):
+            train_ds.set_epoch(epoch - 1)
+            g.manual_seed(cfg.seed + (epoch - 1) * 1009)
+            if cfg.sei_batch_tau > 0 and sei is not None:
+                sampler.epoch = epoch - 1
             backbone.train()
-            for seq, sig in train_loader:
+            last_batch = -1
+            for batch_index, (seq, sig) in enumerate(train_loader):
+                if epoch == start_epoch and batch_index < start_batch:
+                    continue
+                last_batch = batch_index
                 seq = seq.to(device, non_blocking=True).float()
                 sig = sig[..., :1].to(device, non_blocking=True).float()
                 B = seq.shape[0]
@@ -425,10 +512,18 @@ def run(cfg):
                              f"loss {rec['loss']:.4e}  V {rec['V_norm']:.3f}  "
                              f"grad {gn:.2e}  lr {rec['lr']:.2e}  ({rec['wall_s']:.0f}s)")
 
+                if cfg.max_steps and global_step >= cfg.max_steps:
+                    break
+
             if epoch % cfg.eval_every_epochs == 0 or epoch == cfg.epochs:
                 track_best(do_eval(epoch, global_step))
                 if cfg.test_eval_every_epochs > 0 and epoch % cfg.test_eval_every_epochs == 0:
                     do_test_eval(epoch, global_step, tag="periodic")
+            complete_epoch = last_batch + 1 == steps_per_epoch
+            save_last(epoch + 1 if complete_epoch else epoch,
+                      0 if complete_epoch else last_batch + 1)
+            if cfg.max_steps and global_step >= cfg.max_steps:
+                break
 
         # FINAL test-set eval on the three selected checkpoints (in memory, not
         # disk): best val paper-score, lowest val Sei-MSE, highest val k-mer.
@@ -445,9 +540,11 @@ def run(cfg):
                      f"sei {te.get('test_sei_mse', float('nan')):.4f}  "
                      f"ratio {te.get('test_sei_ratio', float('nan')):.3f}")
 
-        _final_test(best_state, best["score_epoch"], "best_val", "best_val")
-        _final_test(best_sei_state, best["sei_epoch"], "best_sei", "best_sei")
-        _final_test(best_kmer_state, best["kmer_epoch"], "best_kmer", "best_kmer")
+        # A bounded smoke run must not inspect the held-out test split.
+        if not cfg.max_steps or global_step >= steps_per_epoch * cfg.epochs:
+            _final_test(best_state, best["score_epoch"], "best_val", "best_val")
+            _final_test(best_sei_state, best["sei_epoch"], "best_sei", "best_sei")
+            _final_test(best_kmer_state, best["kmer_epoch"], "best_kmer", "best_kmer")
     finally:
         metrics.close()
         evals.close()

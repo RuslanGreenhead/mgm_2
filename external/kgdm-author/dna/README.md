@@ -32,13 +32,27 @@ src/
 
 ## ⚙️ Setup
 
-Provide a data directory containing the promoter FASTA (+ `.fai`), the
-plus/minus CAGE bigWigs, the FANTOM TSS table and the Sei weights
-(`best.sei.model.pth.tar`). `data.data_dir` in `configs/config.yaml` defaults to
-the relative `data/dna_promoter` (resolved from the `dna/` directory you run
-from) — either symlink your copy there (`ln -s /abs/path dna/data`) or override
-per-run with `--data_dir /abs/path`. Splits are by chromosome: **train** = all
-but chr8/9/10, **valid** = chr10, **test** = chr8/9.
+Pass the same prepared arrays as R-MGM with `--data_dir` and the extracted Sei
+directory with `--sei_data_dir`. The prepared manifest is hash-verified at
+startup. Splits are by chromosome: **train** = all but chr8/9/10, **valid** =
+chr10, **test** = chr8/9. Set `PYTHONPATH` to include the project `src` directory
+and this `dna` directory, then run `python -m src.main` from this `dna` directory.
+
+The original `src/data` modules were absent from the checked-in source. This
+repository supplies a prepared-array adapter and a deterministic activity-
+coherent sampler. The sampler draws an activity anchor and samples a batch
+without replacement with weights proportional to
+`exp(-abs(activity-anchor)/tau)`. This reconstruction must not be described as
+bitwise reproduction of an unavailable original sampler.
+
+The activity bank is computed once with Sei and saved in the run directory.
+Sei inference uses batches of one to fit a 16 GB V100. `last.pt` contains the
+model, EMA, optimizer, scheduler, RNG state, and resume position; the three
+validation-selected EMA weights are saved as `best_score.pt`, `best_sei.pt`, and
+`best_kmer.pt`. Training and evaluation events are written to JSONL files.
+`--resume /path/to/last.pt --epochs 200` resumes the same run directory. For a
+CPU smoke test only, use `--skip_sei --sei_batch_tau 0 --wandb_mode disabled
+--max_steps 2`. Full benchmark runs must enable Sei and coherent batches.
 
 ## 🎯 Reproduce a paper recipe
 

@@ -14,6 +14,7 @@ data:
   # `python -m src.main` from. Point this at your local copy (symlink `data/`
   # at the data, or override with `--data_dir /abs/path`).
   data_dir: data/dna_promoter
+  sei_data_dir: null
   logs_root: ./logs
   batch: 128
   val_batch: 128

@@ -22,11 +22,15 @@ def select_stages(run_dir: Path, count: int) -> list[Path]:
 
 
 def make_plot(run_dir: Path, output: Path, rows: int, stages: int,
-              indices: list[int] | None) -> None:
+              indices: list[int] | None, compare_run_dir: Path | None = None) -> None:
     paths = select_stages(run_dir, stages)
-    images = [Image.open(path).convert("RGB") for path in paths]
-    size = images[0].size
-    if any(image.size != size for image in images) or size[0] % 32 or size[1] % 32:
+    run_dirs = [run_dir]
+    if compare_run_dir is not None:
+        run_dirs.append(compare_run_dir)
+    images = [[Image.open(folder / path.name).convert("RGB") for path in paths]
+              for folder in run_dirs]
+    size = images[0][0].size
+    if any(image.size != size for run in images for image in run) or size[0] % 32 or size[1] % 32:
         raise ValueError("Expected matching 32-by-32 tiled CIFAR-10 grids")
     columns = size[0] // 32
     tiles = columns * (size[1] // 32)
@@ -39,18 +43,25 @@ def make_plot(run_dir: Path, output: Path, rows: int, stages: int,
     cell = 32 * scale
     margin = 12
     header = 28
-    canvas = Image.new("RGB", (margin * 2 + stages * cell,
-                               margin * 2 + header + rows * cell), "white")
+    label_width = 80 if compare_run_dir is not None else 0
+    canvas = Image.new("RGB", (margin * 2 + label_width + stages * cell,
+                               margin * 2 + header + rows * len(run_dirs) * cell), "white")
     draw = ImageDraw.Draw(canvas)
-    for column, (path, source) in enumerate(zip(paths, images)):
+    for column, path in enumerate(paths):
         name = "init" if column == 0 else f"{int(path.stem.split('_')[1]) / 1000:g} Mimg"
-        draw.text((margin + column * cell + 4, margin + 4), name, fill="black")
-        for row, index in enumerate(indices):
-            left = (index % columns) * 32
-            top = (index // columns) * 32
-            tile = source.crop((left, top, left + 32, top + 32))
-            tile = tile.resize((cell, cell), Image.Resampling.NEAREST)
-            canvas.paste(tile, (margin + column * cell, margin + header + row * cell))
+        draw.text((margin + label_width + column * cell + 4, margin + 4), name, fill="black")
+        for method, (folder, run_images) in enumerate(zip(run_dirs, images)):
+            source = run_images[column]
+            for row, index in enumerate(indices):
+                y = margin + header + (row * len(run_dirs) + method) * cell
+                if compare_run_dir is not None:
+                    label = folder.name.split("-")[0].split("_")[0]
+                    draw.text((margin, y + cell // 2), label, fill="black")
+                left = (index % columns) * 32
+                top = (index // columns) * 32
+                tile = source.crop((left, top, left + 32, top + 32))
+                tile = tile.resize((cell, cell), Image.Resampling.NEAREST)
+                canvas.paste(tile, (margin + label_width + column * cell, y))
     output.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(output)
 
@@ -61,13 +72,15 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--rows", type=int, default=8)
     parser.add_argument("--stages", type=int, default=6)
+    parser.add_argument("--compare-run-dir", type=Path,
+                        help="Second run with matching fixed-noise grids")
     parser.add_argument("--indices", help="Comma-separated tile indices, one per row")
     args = parser.parse_args()
     if args.rows < 1:
         parser.error("--rows must be positive")
     indices = [int(value) for value in args.indices.split(",")] if args.indices else None
     output = args.output or args.run_dir / f"sample_progress_{args.stages}stages.png"
-    make_plot(args.run_dir, output, args.rows, args.stages, indices)
+    make_plot(args.run_dir, output, args.rows, args.stages, indices, args.compare_run_dir)
     print(output)
 
 

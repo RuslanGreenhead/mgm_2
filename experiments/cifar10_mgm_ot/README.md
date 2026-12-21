@@ -232,13 +232,17 @@ samples in each row:
 
 ```bash
 python experiments/cifar10_mgm_ot/plot_sample_progress.py \
-  "$MGM_ROOT/runs/exact-1to1-full-seed565548478" --rows 8 --stages 6
+  "$MGM_ROOT/runs/exact-1to1-full-seed565548478" \
+  --compare-run-dir "$MGM_ROOT/runs/sinkhorn-1to1-full-seed565548478" \
+  --rows 8 --stages 6
 ```
 
 For a four-stage pilot comparison, set `--stages 4` and use its existing run
-directory. The plot script selects evenly spaced saved grids and writes a PNG
-in the run directory. Pass `--indices 0,1,2,3,4,5` to choose specific tile
-positions, together with `--rows 6`.
+directories. The plot script selects evenly spaced saved grids and writes a
+PNG in the first run directory. Each sample has an exact-OT row immediately
+above its Sinkhorn row, with matched latent inputs and training stages. Pass
+`--indices 0,1,2,3,4,5` to choose specific tile positions, together with
+`--rows 6`.
 
 ## Pairing details
 

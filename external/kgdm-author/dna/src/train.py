@@ -541,7 +541,7 @@ def run(cfg):
                      f"ratio {te.get('test_sei_ratio', float('nan')):.3f}")
 
         # A bounded smoke run must not inspect the held-out test split.
-        if not cfg.max_steps or global_step >= steps_per_epoch * cfg.epochs:
+        if not cfg.defer_test and (not cfg.max_steps or global_step >= steps_per_epoch * cfg.epochs):
             _final_test(best_state, best["score_epoch"], "best_val", "best_val")
             _final_test(best_sei_state, best["sei_epoch"], "best_sei", "best_sei")
             _final_test(best_kmer_state, best["kmer_epoch"], "best_kmer", "best_kmer")

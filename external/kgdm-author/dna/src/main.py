@@ -113,6 +113,8 @@ def parse_args():
     p.add_argument("--max_steps", type=int, default=None, help="Stop after this many total updates (smoke test)")
     p.add_argument("--sei_data_dir", default=None, help="Raw directory with Sei weights and target names")
     p.add_argument("--skip_sei", action="store_true", help="Fast smoke test without Sei or coherent batches")
+    p.add_argument("--defer_test", action="store_true",
+                   help="Keep test sealed during a pilot that will be resumed")
     p.add_argument("--wandb_project", default=None)
     p.add_argument("--wandb_entity", default=None)
     p.add_argument("--wandb_mode", default=None, choices=("online", "offline", "disabled"))
@@ -147,7 +149,7 @@ def build_cfg(args):
 
     # 2) explicit CLI flags win over everything
     for k, v in vars(args).items():
-        if k in ("config", "winners", "formulation", "resume", "max_steps", "skip_sei"):
+        if k in ("config", "winners", "formulation", "resume", "max_steps", "skip_sei", "defer_test"):
             continue
         if v is not None:
             flat[k] = v
@@ -156,6 +158,7 @@ def build_cfg(args):
     cfg.resume = args.resume
     cfg.max_steps = args.max_steps
     cfg.skip_sei = args.skip_sei
+    cfg.defer_test = args.defer_test
     _validate(cfg)
     return cfg
 

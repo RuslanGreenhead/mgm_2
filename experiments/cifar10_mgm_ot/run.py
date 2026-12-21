@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -143,6 +144,7 @@ def main() -> None:
     training.add_argument("recipe", choices=SPEC["recipes"])
     training.add_argument("--gpus", type=int, default=2)
     training.add_argument("--seed", type=int, default=SPEC["seed"])
+    training.add_argument("--run-label", help="Optional label for a distinct run directory")
     training.add_argument("--checkpoint", type=Path, help="Default: shared final warmup snapshot")
     training.add_argument("--resume", action="store_true")
     training.add_argument("--smoke", action="store_true", help="Run four joint iterations without FID")
@@ -240,11 +242,14 @@ def main() -> None:
     if (args.duration_mimg <= 0 or args.tick_kimg < 1 or args.snapshot_ticks < 1
             or args.state_dump_ticks < 1):
         parser.error("Duration and reporting intervals must be positive")
+    if args.run_label and not re.fullmatch(r"[A-Za-z0-9_-]+", args.run_label):
+        parser.error("--run-label must contain only letters, numbers, dashes or underscores")
     checkpoint = args.checkpoint.resolve() if args.checkpoint else warmup_snapshot
     if args.checkpoint or not args.smoke:
         require_file(checkpoint)
     mode = "smoke" if args.smoke else "runs"
-    output = root / mode / f"{args.recipe}-seed{args.seed}"
+    label = f"-{args.run_label}" if args.run_label else ""
+    output = root / mode / f"{args.recipe}{label}-seed{args.seed}"
     duration = 0.001 if args.smoke else args.duration_mimg
     checkout = PATCHED if args.smoke or recipe["checkout"] == "ot" else AUTHOR
     require_file(checkout / "train.py")

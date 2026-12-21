@@ -208,6 +208,38 @@ images. Each joint update uses a fresh batch for the critic and generator, so
 completed snapshot evaluations. Loss columns contain each tick’s training
 means, not held-out losses.
 
+### Full OT runs and fixed-noise comparisons
+
+The 0.75 Mimg pilot run directories already contain training states. Fresh
+20 Mimg runs use `--run-label full` to keep their outputs separate. A 50 kimg
+tick with snapshots every ten ticks evaluates FID-50K every 500 kimg; state
+dumps every twenty ticks allow resuming every 1 Mimg. Both OT runs use the same
+author checkpoint and seed, each on two B200 GPUs.
+
+```bash
+for recipe in exact-1to1 sinkhorn-1to1; do
+  sbatch -A hpc-3058 -p gpu-b200 -c 4 --mem=48G --gres=gpu:2 -t 1-00:00:00 \
+    -J "mgm-$recipe-full" -o "$MGM_ROOT/logs/mgm-$recipe-full-%j.out" \
+    "$MGM_JOB" train "$recipe" --gpus 2 --run-label full \
+    --checkpoint "$MGM_ROOT/warmup/network-snapshot-050176.pkl" \
+    --duration-mimg 20 --tick-kimg 50 --snapshot-ticks 10 --state-dump-ticks 20
+done
+```
+
+The preview grids use one fixed Gaussian latent grid throughout a run. To show
+six stages from initialization through the final snapshot, with the same eight
+samples in each row:
+
+```bash
+python experiments/cifar10_mgm_ot/plot_sample_progress.py \
+  "$MGM_ROOT/runs/exact-1to1-full-seed565548478" --rows 8 --stages 6
+```
+
+For a four-stage pilot comparison, set `--stages 4` and use its existing run
+directory. The plot script selects evenly spaced saved grids and writes a PNG
+in the run directory. Pass `--indices 0,1,2,3,4,5` to choose specific tile
+positions, together with `--rows 6`.
+
 ## Pairing details
 
 At each critic or generator optimizer update, the OT variants gather detached

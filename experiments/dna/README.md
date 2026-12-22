@@ -96,6 +96,9 @@ To continue denoising from a checkpoint, pass `--resume /path/to/edm-init/last.p
 and a larger total `--steps`. Keep the generator type and sigma parameters
 unchanged when resuming R-MGM. Uninitialized R-MGM runs still use the original
 generator and critic unless their config explicitly sets `generator_type=edm`.
+For multi-GPU warmup, launch this script with `torchrun`; `batch_size` remains
+the global batch and must divide the rank count. Validation and checkpoint
+writing occur on rank zero. A resumed warmup must use the same rank count.
 Sei uses a separate evaluation batch size of one by default to fit alongside
 the R-MGM networks on 11 GB GPUs. A runner smoke test may use
 `--max-valid-examples 32`; omit that flag for a full validation run.

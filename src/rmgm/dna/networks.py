@@ -73,7 +73,10 @@ class EDMGenerator(nn.Module):
         raw = self.net(torch.cat((noisy / scale, signal, features), dim=-1))
         return sd2 / scale.square() * noisy + sigma * self.sigma_data / scale * raw
 
-    def forward(self, noise: torch.Tensor, signal: torch.Tensor) -> torch.Tensor:
+    def forward(self, noise: torch.Tensor, signal: torch.Tensor,
+                sigma: torch.Tensor | None = None) -> torch.Tensor:
+        if sigma is not None:
+            return self.denoise(noise, sigma, signal)
         denoised = self.denoise(self.sigma_init * noise, self.sigma_init, signal)
         # EDM predicts in ambient space; map its output onto the DNA manifold.
         positive = F.softplus(denoised, beta=10)

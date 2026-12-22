@@ -18,7 +18,16 @@ from . import OUTPUT
 from .data import PreparedData, sha256, write_json
 from .evaluation import distribution_metrics, static_geometry
 from .geometry import rotation_residual
-from .models import Field, Generator, flow_objective, generate, mgm_objective
+from .models import Field, Generator, flow_objective, generate, generator_denoising_loss, mgm_objective
+
+
+def is_mgm(method):
+    return method in ("mgm", "mgm_ot_exact", "mgm_ot_sinkhorn")
+
+
+def pairing_for(method):
+    return {"mgm": "independent", "mgm_ot_exact": "exact",
+            "mgm_ot_sinkhorn": "sinkhorn"}[method]
 
 
 def source_hashes():
@@ -117,6 +126,10 @@ def train(args):
     out = Path(args.out or OUTPUT / "runs" / args.method / f"seed{args.seed}")
     out.mkdir(parents=True, exist_ok=True)
     config = {k: v for k, v in vars(args).items() if k not in ("func",)}
+    for key, default in (("generator_warmup", 0), ("critic_noise", 0.0),
+                         ("ot_epsilon", 0.5), ("ot_iterations", 2000),
+                         ("ot_tolerance", 1e-3)):
+        config.setdefault(key, default)
     config.update({"manifest_sha256": sha256(args.manifest), "source_sha256": source_hashes(),
                    "dependency_versions": dependency_versions(),
                    "gpu_guard": guard, "source_verification": data.source_verification,
@@ -126,27 +139,31 @@ def train(args):
                    "data_status": data.manifest.get("protocol_label", "PUBLIC_TWO_OBJECT_INTEGRATION_ONLY") if data.manifest["smoke_only"] else "licensed_object_heldout",
                    "physical_success_evaluation": False})
     config["method_label"] = {"rmf_ccadapt": "RMF-CC adaptation", "rmf_mt": "RMF-MT source-loss adaptation",
-                              "mgm": "MGM", "rfm": "RFM", "glsd": "G-LSD local adaptation"}[args.method]
+                              "mgm": "R-MGM", "mgm_ot_exact": "R-MGM exact OT",
+                              "mgm_ot_sinkhorn": "R-MGM Sinkhorn OT", "rfm": "RFM",
+                              "glsd": "G-LSD local adaptation"}[args.method]
+    config["pairing"] = pairing_for(args.method) if is_mgm(args.method) else None
     pcgrad = None
     if args.method == "rmf_mt":
         from .source_mt import load_source
         _, pcgrad, provenance = load_source()
         config["method_provenance"] = provenance
-    model = Generator(args.width) if args.method == "mgm" else Field(args.width)
+    model = Generator(args.width) if is_mgm(args.method) else Field(args.width)
     model.to(data.device)
-    critic = Field(args.width).to(data.device) if args.method == "mgm" else None
+    critic = Field(args.width).to(data.device) if is_mgm(args.method) else None
     config["model_parameter_count"] = sum(p.numel() for p in model.parameters())
     config["critic_parameter_count"] = sum(p.numel() for p in critic.parameters()) if critic else 0
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     copt = torch.optim.Adam(critic.parameters(), lr=args.lr) if critic else None
     rngs = {"data": make_rng(10000+args.seed, data.device), "generator": make_rng(20000+args.seed, data.device)}
     start, elapsed_before, warmup_seconds, peak_before = 0, 0., 0., 0
+    warmup_completed = False
     checkpoint_path = out / "last.pt"
     if checkpoint_path.exists():
         if not args.resume:
             raise ValueError(f"Run already exists: {out}; use --resume or a new --out")
         saved = torch.load(checkpoint_path, map_location=args.device, weights_only=False)
-        for key in ("method", "seed", "device", "cpu_threads", "width", "batch", "lr", "critic_steps", "warmup", "translation_weight", "manifest_sha256", "source_sha256", "dependency_versions"):
+        for key in ("method", "seed", "device", "cpu_threads", "width", "batch", "lr", "critic_steps", "warmup", "generator_warmup", "critic_noise", "ot_epsilon", "ot_iterations", "ot_tolerance", "translation_weight", "manifest_sha256", "source_sha256", "dependency_versions"):
             if saved["config"][key] != config[key]:
                 raise ValueError(f"Resume mismatch: {key}")
         model.load_state_dict(saved["model"])
@@ -172,6 +189,7 @@ def train(args):
         print(json.dumps({"event": "resume_state_verified", "method": args.method, "step": saved["step"], "device": str(data.device)}), flush=True)
         start, elapsed_before = saved["step"], saved["training_seconds"]
         warmup_seconds = saved.get("warmup_seconds", 0.)
+        warmup_completed = saved.get("warmup_completed", start > 0)
         peak_before = saved.get("peak_cuda_bytes") or 0
         if start > args.iterations:
             raise ValueError("Checkpoint exceeds requested fixed update budget")
@@ -193,23 +211,56 @@ def train(args):
         opt.step()
         return float(norm)
 
-    if critic and start == 0:
+    def save_checkpoint(iteration, elapsed):
+        state = {"step": iteration, "config": config, "model": model.state_dict(),
+                 "optimizer": optimizer.state_dict(), "critic": critic.state_dict() if critic else None,
+                 "critic_optimizer": copt.state_dict() if copt else None,
+                 "rng": {k: r.get_state() for k, r in rngs.items()}, "torch_rng": torch.get_rng_state(),
+                 "python_rng": random.getstate(), "numpy_rng": np.random.get_state(),
+                 "cuda_rng": torch.cuda.get_rng_state(data.device) if data.device.type == "cuda" else None,
+                 "training_seconds": elapsed, "warmup_seconds": warmup_seconds,
+                 "warmup_completed": warmup_completed,
+                 "peak_cuda_bytes": max(peak_before, torch.cuda.max_memory_allocated(data.device)) if data.device.type == "cuda" else None}
+        temporary = out / "last.tmp.pt"
+        torch.save(state, temporary)
+        temporary.replace(checkpoint_path)
+        write_json(out / "train_status.json", {"step": iteration, "training_seconds": elapsed, "losses": losses,
+                    "warmup_seconds": warmup_seconds,
+                    "seconds_per_iteration_excluding_warmup": (elapsed-warmup_seconds)/iteration if iteration else None,
+                    "generator_updates": iteration, "generator_warmup_updates": config["generator_warmup"] if critic else 0,
+                    "critic_updates": args.warmup+iteration*args.critic_steps if critic else 0,
+                    "peak_cuda_bytes": state["peak_cuda_bytes"],
+                    "checkpoint_sha256": sha256(checkpoint_path)})
+        print(json.dumps({"step": iteration, "seconds": round(elapsed, 3), **losses}), flush=True)
+
+    mgm_options = dict(pairing=config["pairing"], critic_noise=config["critic_noise"],
+                       ot_epsilon=config["ot_epsilon"], ot_iterations=config["ot_iterations"],
+                       ot_tolerance=config["ot_tolerance"]) if critic else {}
+    if critic and not warmup_completed:
         warmup_start = time.perf_counter()
+        for _ in range(config["generator_warmup"]):
+            loss = generator_denoising_loss(model, data, rngs["generator"], args.batch, args.translation_weight)
+            update(loss, model, optimizer)
         for _ in range(args.warmup):
-            loss = mgm_objective(model, critic, data, rngs["data"], args.batch, True, args.translation_weight)
+            loss = mgm_objective(model, critic, data, rngs["data"], args.batch, True,
+                                 args.translation_weight, **mgm_options)
             update(loss, critic, copt)
         if data.device.type == "cuda":
             torch.cuda.synchronize(data.device)
         warmup_seconds = time.perf_counter()-warmup_start
+        warmup_completed = True
+        save_checkpoint(0, warmup_seconds)
     for iteration in range(start+1, args.iterations+1):
         if critic:
             for _ in range(args.critic_steps):
-                loss = mgm_objective(model, critic, data, rngs["data"], args.batch, True, args.translation_weight)
+                loss = mgm_objective(model, critic, data, rngs["data"], args.batch, True,
+                                     args.translation_weight, **mgm_options)
                 cnorm = update(loss, critic, copt)
             losses["critic_loss"] = float(loss)
             losses["critic_grad_norm"] = cnorm
             critic.requires_grad_(False)
-            loss = mgm_objective(model, critic, data, rngs["generator"], args.batch, False, args.translation_weight)
+            loss = mgm_objective(model, critic, data, rngs["generator"], args.batch, False,
+                                 args.translation_weight, **mgm_options)
             gnorm = update(loss, model, optimizer)
             critic.requires_grad_(True)
         elif args.method == "rmf_mt":
@@ -230,25 +281,7 @@ def train(args):
             if data.device.type == "cuda":
                 torch.cuda.synchronize(data.device)
             elapsed = elapsed_before + time.perf_counter()-wall_start
-            state = {"step": iteration, "config": config, "model": model.state_dict(),
-                     "optimizer": optimizer.state_dict(), "critic": critic.state_dict() if critic else None,
-                     "critic_optimizer": copt.state_dict() if copt else None,
-                     "rng": {k: r.get_state() for k, r in rngs.items()}, "torch_rng": torch.get_rng_state(),
-                     "python_rng": random.getstate(), "numpy_rng": np.random.get_state(),
-                     "cuda_rng": torch.cuda.get_rng_state(data.device) if data.device.type == "cuda" else None,
-                     "training_seconds": elapsed}
-            state["warmup_seconds"] = warmup_seconds
-            state["peak_cuda_bytes"] = max(peak_before, torch.cuda.max_memory_allocated(data.device)) if data.device.type == "cuda" else None
-            temporary = out / "last.tmp.pt"
-            torch.save(state, temporary)
-            temporary.replace(checkpoint_path)
-            write_json(out / "train_status.json", {"step": iteration, "training_seconds": elapsed, "losses": losses,
-                        "warmup_seconds": warmup_seconds,
-                        "seconds_per_iteration_excluding_warmup": (elapsed-warmup_seconds)/iteration,
-                        "generator_updates": iteration, "critic_updates": args.warmup+iteration*args.critic_steps if critic else 0,
-                        "peak_cuda_bytes": state["peak_cuda_bytes"],
-                        "checkpoint_sha256": sha256(checkpoint_path)})
-            print(json.dumps({"step": iteration, "seconds": round(elapsed, 3), **losses}), flush=True)
+            save_checkpoint(iteration, elapsed)
     return str(checkpoint_path)
 
 
@@ -262,7 +295,7 @@ def load_run(checkpoint, device, allow_smoke):
     if sha256(cfg["manifest"]) != cfg["manifest_sha256"]:
         raise ValueError("Dataset manifest changed since training")
     data = PreparedData(cfg["manifest"], device, allow_smoke)
-    model = Generator(cfg["width"]) if cfg["method"] == "mgm" else Field(cfg["width"])
+    model = Generator(cfg["width"]) if is_mgm(cfg["method"]) else Field(cfg["width"])
     model.to(device).load_state_dict(saved["model"])
     model.eval()
     return cfg, data, model, saved["step"]
@@ -331,7 +364,7 @@ def evaluate(args):
         results.append(metrics)
     summary = {"method": cfg["method"], "seed": cfg["seed"], "training_iteration": iteration,
                "method_label": cfg.get("method_label", cfg["method"]), "method_provenance": cfg.get("method_provenance"),
-               "nfe": 1 if cfg["method"] == "mgm" else args.steps,
+               "nfe": 1 if is_mgm(cfg["method"]) else args.steps,
                "split": args.split, "eval_seed": args.eval_seed, "n_objects": len(results),
                "evaluation_config": {k: v for k, v in vars(args).items() if k not in ("func",)},
                "gpu_guard": guard,

@@ -1,0 +1,12 @@
+{
+  "split_seed": 2026,
+  "train_seeds": [0, 1, 2],
+  "methods": ["mgm", "mgm_ot_exact", "mgm_ot_sinkhorn", "rmf_mt", "rfm"],
+  "shared": {"batch": 256, "width": 128, "lr": 0.0002, "translation_weight": 1.0},
+  "mgm": {"generator_warmup": 1000, "critic_warmup": 500, "critic_steps": 5,
+           "critic_noise": 0.02, "ot_epsilon": 0.5, "ot_iterations": 2000,
+           "ot_tolerance": 0.001},
+  "stages": {"smoke": 2, "pilot": 2000, "full": 50000},
+  "evaluation": {"samples": 512, "collision_samples": 100, "eval_seed": 96231,
+                 "rfm_steps": [1, 50, 100]}
+}

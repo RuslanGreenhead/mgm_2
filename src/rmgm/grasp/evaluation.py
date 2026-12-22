@@ -66,6 +66,8 @@ def product_distance2(r1, p1, r2, p2):
 def distribution_metrics(r, p, target_r, target_p, radius):
     if min(len(r), len(target_r)) < 2:
         raise ValueError("Unbiased MMD needs >=2 draws per sample")
+    r, p, target_r, target_p = (np.asarray(x, dtype=np.float64) for x in
+                                (r, p, target_r, target_p))
     xy = product_distance2(r, p, target_r, target_p)
     xx = product_distance2(r, p, r, p)
     yy = product_distance2(target_r, target_p, target_r, target_p)

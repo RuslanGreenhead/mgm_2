@@ -6,10 +6,13 @@ for flow training, and sampling integrates backwards from 1 to 0.
 """
 
 import torch
+import roma
 from torch import nn
 from torch.func import jvp
 
-from .geometry import exp, hat, inner, path, prior, quaternion_rotation, step, vee
+from .geometry import exp, hat, inner, log, path, prior, quaternion_rotation, step, vee
+from .noise import perturb_critic_observation
+from .ot import paired_targets
 
 
 def mlp(inp, out, width):
@@ -56,22 +59,44 @@ class Field(nn.Module):
         return self.net(torch.cat((r.flatten(-2), p, s, t, condition), -1))
 
 
-def mgm_objective(generator, critic, data, rng, batch, critic_update, weight=1.0):
+def mgm_objective(generator, critic, data, rng, batch, critic_update, weight=1.0,
+                  pairing="independent", critic_noise=0.0, ot_epsilon=0.5,
+                  ot_iterations=2000, ot_tolerance=1e-3):
     ids, r1, p1 = data.sample(batch, rng)
     z = torch.randn(batch, generator.latent, generator=rng, device=data.device)
-    folded = 0.5 * torch.rand(batch, 1, generator=rng, device=data.device)
-    time = torch.where(torch.rand(batch, 1, generator=rng, device=data.device) < 0.5, folded, 1-folded)
     if critic_update:
         with torch.no_grad():
             r0, p0 = generator(z, data, ids)
-            rt, pt, velocity = path(r0, p0, r1, p1, time)
     else:
         r0, p0 = generator(z, data, ids)
-        rt, pt, velocity = path(r0, p0, r1, p1, time)
+    r1, p1 = paired_targets(ids, r0, p0, r1, p1, pairing, rng, weight,
+                            ot_epsilon, ot_iterations, ot_tolerance)
+    folded = 0.5 * torch.rand(batch, 1, generator=rng, device=data.device)
+    time = torch.where(torch.rand(batch, 1, generator=rng, device=data.device) < 0.5, folded, 1-folded)
+    rt, pt, velocity = path(r0, p0, r1, p1, time)
+    if critic_update:
+        rt, pt, velocity = perturb_critic_observation(rt, pt, velocity, folded, rng, critic_noise)
     pred = critic(rt, pt, folded, folded, critic.encode(data, ids))
     if critic_update:
         return inner(pred-velocity, pred-velocity, weight).mean() / 6
     return (2 * inner(pred, velocity, weight) - inner(pred, pred, weight)).mean() / 6
+
+
+def generator_denoising_loss(generator, data, rng, batch, weight=1.0):
+    """Pretrain the residual map to invert perturbations of positive train poses."""
+    ids, clean_r, clean_p = data.sample(batch, rng)
+    direction = torch.randn(batch, 3, generator=rng, device=data.device)
+    angle = 0.1 + 1.4 * torch.rand(batch, 1, generator=rng, device=data.device)
+    delta_r = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-8) * angle
+    corrupted_r = clean_r @ exp(delta_r)
+    corrupted_p = clean_p + 0.5 * torch.randn(batch, 3, generator=rng, device=data.device)
+    z = torch.randn(batch, generator.latent, generator=rng, device=data.device)
+    z[:, :4] = roma.rotmat_to_unitquat(corrupted_r)
+    z[:, 4:7] = corrupted_p
+    predicted_r, predicted_p = generator(z, data, ids)
+    angular_error = log(predicted_r.transpose(-1, -2) @ clean_r)
+    error = torch.cat((angular_error, predicted_p - clean_p), -1)
+    return inner(error, error, weight).mean() / 6
 
 
 def flow_objective(method, field, data, rng, batch, weight=1.0):
@@ -114,7 +139,7 @@ def flow_objective(method, field, data, rng, batch, weight=1.0):
 @torch.no_grad()
 def generate(method, model, data, object_index, rng, count, steps=1):
     ids = torch.full((count,), object_index, device=data.device, dtype=torch.long)
-    if method == "mgm":
+    if method.startswith("mgm"):
         if steps != 1:
             raise ValueError("MGM is a direct 1-NFE generator; --steps must be 1")
         z = torch.randn(count, model.latent, generator=rng, device=data.device)

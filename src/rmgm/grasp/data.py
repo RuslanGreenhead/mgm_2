@@ -51,7 +51,7 @@ def fetch_public(destination=None):
         blob = hashlib.sha1(f"blob {len(contents)}\0".encode() + contents).hexdigest()
         if blob != item["sha"]:
             raise ValueError(f"Upstream Git blob verification failed: {target}")
-        receipts.append({"path": str(target.resolve()), "url": url, "bytes": len(contents),
+        receipts.append({"path": item["path"], "url": url, "bytes": len(contents),
                          "git_blob_sha1": blob, "sha256": sha256(target)})
     manifest = {"source": "NVIDIA ACRONYM official public examples", "commit": ACRONYM_COMMIT,
                 "downloaded_utc": datetime.now(timezone.utc).isoformat(),
@@ -371,6 +371,14 @@ def prepare(grasps_root, mesh_root, destination, seed=2026, points=256, smoke_on
     else:
         raise ValueError(f"Unknown split protocol: {protocol}")
     license_evidence = json.loads(Path(license_record).read_text(encoding="utf-8")) if license_record else None
+    if license_evidence and "public examples" in license_evidence.get("source", ""):
+        for item in license_evidence.get("files", []):
+            relative = PurePosixPath(item["path"])
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("License receipt paths must be relative to the public data root")
+            asset = Path(license_record).parent.joinpath(*relative.parts)
+            if not asset.is_file() or sha256(asset) != item["sha256"]:
+                raise ValueError(f"Public asset differs from download receipt: {relative}")
     manifest = {"schema": 2, "seed": seed, "smoke_only": smoke_only, "protocol": protocol,
                 "protocol_label": "within-object held-out-pose pilot, NOT unseen-object ACRONYM" if protocol == "within_object_heldout_pose" else "object-held-out",
                 "benchmark_ready": not smoke_only and license_evidence is not None,

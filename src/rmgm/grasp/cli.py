@@ -2,15 +2,19 @@
 
 import argparse
 import json
+import os
+from pathlib import Path
 
 from . import OUTPUT, ROOT
+
+ACRONYM_ROOT = Path(os.environ.get("RMGM_ACRONYM_ROOT", ROOT / "acronym")).expanduser()
 
 
 def parser():
     p = argparse.ArgumentParser(description="Real ACRONYM SE(3) preparation and conditional generation. No implicit GPU jobs.")
     sub = p.add_subparsers(dest="command", required=True)
     public = sub.add_parser("fetch-public", help="Fetch only official, pinned, licensed public examples")
-    public.add_argument("--destination", default=str(ROOT / "external/acronym-data/public"))
+    public.add_argument("--destination", default=str(ACRONYM_ROOT))
     full = sub.add_parser("fetch-full-grasps", help="Optional official ~1.6GB grasp archive, not gated meshes")
     full.add_argument("--destination", default=str(ROOT / "external/acronym-data/full"))
     full.add_argument("--expected-sha256")
@@ -27,7 +31,8 @@ def parser():
     prep.add_argument("--protocol", choices=("object_heldout", "within_object_heldout_pose"), default="object_heldout")
     train = sub.add_parser("train")
     train.add_argument("--manifest", required=True)
-    train.add_argument("--method", choices=("mgm", "rfm", "rmf_ccadapt", "rmf_mt", "glsd"), required=True)
+    train.add_argument("--method", choices=("mgm", "mgm_ot_exact", "mgm_ot_sinkhorn",
+                                            "rfm", "rmf_ccadapt", "rmf_mt", "glsd"), required=True)
     train.add_argument("--seed", type=int, default=0)
     train.add_argument("--iterations", type=int, default=10000)
     train.add_argument("--batch", type=int, default=256)
@@ -36,6 +41,11 @@ def parser():
     train.add_argument("--translation-weight", type=float, default=1.)
     train.add_argument("--critic-steps", type=int, default=5)
     train.add_argument("--warmup", type=int, default=100)
+    train.add_argument("--generator-warmup", type=int, default=0)
+    train.add_argument("--critic-noise", type=float, default=0.0)
+    train.add_argument("--ot-epsilon", type=float, default=0.5)
+    train.add_argument("--ot-iterations", type=int, default=2000)
+    train.add_argument("--ot-tolerance", type=float, default=1e-3)
     train.add_argument("--save-every", type=int, default=500)
     train.add_argument("--out")
     train.add_argument("--resume", action="store_true")
@@ -47,7 +57,7 @@ def parser():
     ev.add_argument("--eval-seed", type=int, default=96231)
     ev.add_argument("--collision-samples", type=int, default=100)
     ev.add_argument("--skip-collision", action="store_true")
-    ev.add_argument("--official-gripper", default=str(ROOT / "external/acronym-data/public/data/franka_gripper_collision_mesh.stl"))
+    ev.add_argument("--official-gripper", default=str(ACRONYM_ROOT / "data/franka_gripper_collision_mesh.stl"))
     ev.add_argument("--out")
     for command in (train, ev):
         command.add_argument("--device", default="cpu")
@@ -103,7 +113,8 @@ def main():
         print(json.dumps({k: v for k, v in result.items() if k != "objects"}, indent=2))
         print("Objects:", [(o["object_id"], o["split"], o["n_positive"]) for o in result["objects"]])
     elif args.command == "train":
-        if min(args.iterations, args.batch, args.width, args.save_every, args.critic_steps) < 1 or args.warmup < 0:
+        if min(args.iterations, args.batch, args.width, args.save_every, args.critic_steps,
+               args.ot_iterations) < 1 or min(args.warmup, args.generator_warmup, args.critic_noise) < 0 or args.ot_epsilon <= 0 or args.ot_tolerance <= 0:
             p.error("Positive training sizes and nonnegative warmup required")
         from .runner import train
         print(train(args))

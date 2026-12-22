@@ -14,6 +14,7 @@ import torch
 
 from experiments.dna.prepare import FILENAMES, prepare
 from experiments.dna.train import main as train_main
+from experiments.dna.warmup_edm import main as edm_main
 from rmgm.dna.data import PromoterArrays
 
 
@@ -49,6 +50,48 @@ def create_source(directory: Path) -> None:
 
 
 class PipelineTests(unittest.TestCase):
+    def test_edm_warmup_and_rmgm_handoff(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, processed = root / "raw", root / "processed"
+            source.mkdir()
+            create_source(source)
+            prepare(source, processed, limit=6)
+            config = {"seed": 2, "epochs": 1, "batch_size": 2, "num_workers": 0,
+                      "width": 8, "critic_width": 8, "blocks": 1,
+                      "generator_type": "edm", "edm_sigma_data": 0.5,
+                      "edm_sigma_init": 2.5, "critic_warmup": 0,
+                      "critic_steps": 1, "lr_g": 2e-4, "lr_c": 2e-4,
+                      "grad_clip": 1.0, "train_shift": 10,
+                      "log_every": 1, "checkpoint_every_steps": 1}
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(config))
+            warmup = root / "edm"
+            with patch("sys.argv", ["warmup_edm.py", "--config", str(config_path),
+                                    "--data", str(processed), "--output", str(warmup),
+                                    "--steps", "1", "--valid-examples", "2", "--device", "cpu"]):
+                edm_main()
+            checkpoint = warmup / "denoiser_1.pt"
+            self.assertTrue(checkpoint.is_file())
+            with patch("sys.argv", ["warmup_edm.py", "--config", str(config_path),
+                                    "--data", str(processed), "--output", str(warmup),
+                                    "--steps", "2", "--valid-examples", "2", "--device", "cpu",
+                                    "--resume", str(warmup / "last.pt")]):
+                edm_main()
+            self.assertTrue((warmup / "denoiser_2.pt").is_file())
+            run = root / "rmgm"
+            with patch("sys.argv", ["train.py", "--config", str(config_path),
+                                    "--data", str(processed), "--output", str(run),
+                                    "--device", "cpu", "--edm-denoiser-init", str(checkpoint),
+                                    "--max-steps", "1", "--max-valid-examples", "2"]):
+                train_main()
+            state = torch.load(run / "last.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(state["method"]["iteration"], 1)
+            self.assertEqual(state["config"]["generator_type"], "edm")
+            events = [json.loads(line) for line in (run / "history.jsonl").read_text().splitlines()]
+            self.assertEqual(events[0]["split"], "valid_initial")
+            self.assertTrue(np.isfinite(events[-1]["kmer_pearson"]))
+
     def test_preparation_and_cli_smoke(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

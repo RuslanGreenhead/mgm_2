@@ -147,6 +147,8 @@ def main() -> None:
                                 help="Generator-only warmup checkpoint")
     initialization.add_argument("--denoiser-init", type=Path,
                                 help="Gaussian denoising checkpoint for generator and critic")
+    initialization.add_argument("--edm-denoiser-init", type=Path,
+                                help="Noise-conditioned EDM checkpoint for generator and critic")
     parser.add_argument("--max-steps", type=int, help="Short local smoke run")
     parser.add_argument("--max-valid-examples", type=int,
                         help="Limit validation examples for a smoke run only")
@@ -182,16 +184,27 @@ def run(args: argparse.Namespace, device: torch.device, rank: int, world_size: i
         config["seed"] = args.seed
     if args.sei_data_dir is not None:
         config["sei_data_dir"] = str(args.sei_data_dir.resolve())
+    if args.edm_denoiser_init:
+        config["generator_type"] = "edm"
     seed_all(int(config["seed"]))
     rng = torch.Generator(device=device).manual_seed(int(config["seed"]) + 1000 + rank)
     model = PromoterRMGM(config, device)
-    warmup_path = args.denoiser_init or args.generator_init
+    warmup_path = args.edm_denoiser_init or args.denoiser_init or args.generator_init
     if warmup_path:
         warmup = torch.load(warmup_path, map_location=device, weights_only=True)
         for key, default in (("seed", 0), ("width", 256), ("blocks", 20), ("train_shift", 10)):
             if warmup["config"].get(key, default) != config.get(key, default):
                 raise ValueError(f"Generator warmup configuration changed: {key}")
-        if args.denoiser_init:
+        if args.edm_denoiser_init:
+            if warmup.get("corruption") != "edm":
+                raise ValueError("--edm-denoiser-init requires an EDM checkpoint")
+            for key in ("edm_sigma_data", "edm_sigma_init"):
+                if float(warmup[key]) != float(config[key]):
+                    raise ValueError(f"EDM warmup configuration changed: {key}")
+            model.initialize_from_edm(warmup["generator"])
+            config["edm_denoiser_init"] = str(warmup_path.resolve())
+            config["edm_denoiser_steps"] = int(warmup["steps"])
+        elif args.denoiser_init:
             if warmup.get("corruption") != "gaussian":
                 raise ValueError("--denoiser-init requires a checkpoint from --mode gaussian")
             model.initialize_from_denoiser(warmup["generator"])
@@ -209,11 +222,12 @@ def run(args: argparse.Namespace, device: torch.device, rank: int, world_size: i
         state = torch.load(args.resume, map_location=device, weights_only=False)
         if float(state["config"].get("critic_noise_angle", 0.0)) != float(config.get("critic_noise_angle", 0.0)):
             raise ValueError("Cannot resume with a different critic_noise_angle")
-        for key in ("seed", "batch_size", "width", "critic_width", "blocks", "train_shift"):
+        for key in ("seed", "batch_size", "width", "critic_width", "blocks", "train_shift",
+                    "generator_type", "edm_sigma_data", "edm_sigma_init"):
             if state["config"].get(key) != config.get(key):
                 raise ValueError(f"Resume configuration changed: {key}")
         model.load_state_dict(state["method"])
-        for key in ("denoiser_init", "denoiser_steps"):
+        for key in ("denoiser_init", "denoiser_steps", "edm_denoiser_init", "edm_denoiser_steps"):
             if key in state["config"]:
                 config[key] = state["config"][key]
         start_epoch = state["epoch"]
@@ -244,6 +258,7 @@ def run(args: argparse.Namespace, device: torch.device, rank: int, world_size: i
         "config": config,
         "generator_init": str(args.generator_init) if args.generator_init else None,
         "denoiser_init": config.get("denoiser_init"),
+        "edm_denoiser_init": config.get("edm_denoiser_init"),
         "max_valid_examples": args.max_valid_examples,
         "data_manifest": manifest,
         "git_commit": git_commit(),
@@ -259,7 +274,7 @@ def run(args: argparse.Namespace, device: torch.device, rank: int, world_size: i
         sei = KGDMSeiMetric(Path(config["sei_data_dir"]), ROOT / "external/kgdm-author/dna")
     history_file = (args.output / "history.jsonl").open("a") if primary else nullcontext()
     with history_file as history:
-        if primary and args.denoiser_init:
+        if primary and (args.denoiser_init or args.edm_denoiser_init):
             initial_rng = torch.Generator(device=device).manual_seed(int(config["seed"]) + 2000)
             metrics = evaluate(model, valid_loader, initial_rng, sei,
                                max_examples=args.max_valid_examples,

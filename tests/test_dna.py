@@ -16,6 +16,8 @@ from rmgm.dna.evaluation import kmer_counts, kmer_pearson
 from rmgm.dna.geometry import (critic_orthant_jitter, fisher_rao_distance, from_logits,
                                path, sphere_exp, sphere_log, target_sphere)
 from rmgm.dna.method import PromoterRMGM
+from rmgm.dna.networks import EDMGenerator
+from experiments.dna.warmup_edm import sample_sigmas
 
 
 class GeometryTests(unittest.TestCase):
@@ -78,6 +80,28 @@ class MetricTests(unittest.TestCase):
 
 
 class MethodTests(unittest.TestCase):
+    def test_edm_conditioning_and_critic_handoff(self):
+        config = {"width": 8, "critic_width": 8, "blocks": 1,
+                  "generator_type": "edm", "edm_sigma_data": 0.5,
+                  "edm_sigma_init": 2.5}
+        denoiser = EDMGenerator(8, 1)
+        model = PromoterRMGM(config, torch.device("cpu"))
+        model.initialize_from_edm(denoiser.state_dict())
+        torch.testing.assert_close(model.critic.denoiser.state_dict(), denoiser.state_dict())
+        point = target_sphere(torch.randint(0, 4, (2, 32)))
+        signal = torch.rand(2, 32, 1)
+        low = denoiser.denoise(point, 0.1, signal)
+        high = denoiser.denoise(point, 2.5, signal)
+        self.assertGreater(float((low - high).abs().max()), 1e-3)
+        output = model.critic(torch.full((2, 1, 1), 0.2), point, signal)
+        self.assertLess(float((output * point).sum(-1).abs().max()), 1e-5)
+        generated = model.generator(torch.randn(2, 32, 4), signal)
+        torch.testing.assert_close(generated.square().sum(-1), torch.ones(2, 32),
+                                   atol=1e-5, rtol=1e-5)
+        sigmas = sample_sigmas(1000, 2.5, torch.device("cpu"),
+                               torch.Generator().manual_seed(5))
+        self.assertLessEqual(float(sigmas.max()), 2.5)
+
     def test_denoiser_initialization_and_joint_update(self):
         config = {"width": 8, "critic_width": 8, "blocks": 1,
                   "critic_warmup": 0, "critic_steps": 1}

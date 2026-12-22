@@ -7,7 +7,7 @@ import torch
 from torch.nn.parallel import DistributedDataParallel
 
 from .geometry import critic_orthant_jitter, mean_inner, path, target_sphere
-from .networks import Critic, Generator
+from .networks import Critic, EDMCritic, EDMGenerator, Generator
 
 
 class PromoterRMGM:
@@ -16,8 +16,14 @@ class PromoterRMGM:
         self.device = device
         width = int(config.get("width", 256))
         blocks = int(config.get("blocks", 20))
-        self.generator = Generator(width, blocks).to(device)
-        self.critic = Critic(int(config.get("critic_width", width)), blocks).to(device)
+        self.edm = config.get("generator_type", "standard") == "edm"
+        self.generator = (EDMGenerator(width, blocks,
+                                     float(config.get("edm_sigma_data", 0.5)),
+                                     float(config.get("edm_sigma_init", 2.5)))
+                          if self.edm else Generator(width, blocks)).to(device)
+        self.critic = (EDMCritic(int(config.get("critic_width", width)), blocks,
+                                 float(config.get("edm_sigma_data", 0.5)))
+                       if self.edm else Critic(int(config.get("critic_width", width)), blocks)).to(device)
         self.ema = copy.deepcopy(self.generator).eval()
         self.opt_g = torch.optim.AdamW(self.generator.parameters(), lr=float(config.get("lr_g", 2e-4)), weight_decay=0)
         self.opt_c = torch.optim.AdamW(self.critic.parameters(), lr=float(config.get("lr_c", 2e-4)), weight_decay=0)
@@ -39,6 +45,8 @@ class PromoterRMGM:
     @torch.no_grad()
     def initialize_from_denoiser(self, weights: dict[str, torch.Tensor]) -> None:
         """Transfer a conditional denoiser into a fresh generator and critic."""
+        if self.edm:
+            raise ValueError("Use initialize_from_edm for EDM checkpoints")
         generator = self.generator.net
         critic = self.critic.net
         if (generator.stem.out_channels != critic.stem.out_channels
@@ -53,6 +61,17 @@ class PromoterRMGM:
         critic.stem.weight.zero_()
         critic.stem.weight[:, :generator.stem.in_channels].copy_(generator.stem.weight)
         critic.stem.bias.copy_(generator.stem.bias)
+
+    @torch.no_grad()
+    def initialize_from_edm(self, weights: dict[str, torch.Tensor]) -> None:
+        """Initialize both networks from one conditional, noise-aware denoiser."""
+        if not self.edm or self.config.get("critic_width", self.config["width"]) != self.config["width"]:
+            raise ValueError("EDM initialization requires matching EDM generator and critic widths")
+        self.generator.load_state_dict(weights)
+        self.ema.load_state_dict(weights)
+        self.critic.denoiser.load_state_dict(weights)
+        # Its projected D(x, t + 0.002) - x residual is subsequently trained
+        # against the R-MGM path velocity.
 
     def observation(self, labels: torch.Tensor, signal: torch.Tensor, rng: torch.Generator,
                     critic_noise: bool = False):

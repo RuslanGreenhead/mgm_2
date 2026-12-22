@@ -63,6 +63,39 @@ For a short local test after preparation, use `--max-steps 3` and a smaller
 configuration. The default 20-block networks are intended for a GPU. Add
 `--eval-sei` only after the PyTorch Sei checkpoint and `target.sei.names` are
 available in `sei_data_dir`. `--test` evaluates the selected checkpoint on chr8/9.
+
+## Optional EDM-style denoising initialization
+
+The original Gaussian and spherical warmups remain in `warmup_generator.py`.
+The separate `warmup_edm.py` path trains a CAGE-conditional denoiser on
+`x + sigma * noise`, with EDM input/output scaling, loss weighting, and MGM's
+reflected log-normal noise distribution capped at `sigma=2.5`. Its raw output
+is Euclidean; the one-step generator maps it to the positive nucleotide sphere
+with a smooth positive projection. The generator always evaluates the denoiser
+at `sigma=2.5`, so its public `G(noise, signal)` API does not change. The critic
+reuses all denoiser weights and predicts the tangent projection of
+`D(point, time+0.002, signal)-point`. This is a DNA adaptation of the MGM
+handoff, not the unchanged EDM image architecture.
+
+Use `configs/dna/rmgm_b128_edm_warmup_pilot.json` for both stages. The warmup
+stores `history.jsonl`, `run.json`, a resumable `last.pt`, and immutable
+`denoiser_5000.pt`, `denoiser_20000.pt`, and `denoiser_50000.pt` milestones:
+
+```bash
+PYTHONPATH=src python experiments/dna/warmup_edm.py \
+  --config configs/dna/rmgm_b128_edm_warmup_pilot.json \
+  --data /path/to/promoters_rmf10 --output /path/to/edm-init \
+  --steps 50000
+PYTHONPATH=src python experiments/dna/train.py \
+  --config configs/dna/rmgm_b128_edm_warmup_pilot.json \
+  --data /path/to/promoters_rmf10 --output /path/to/edm-rmgm \
+  --edm-denoiser-init /path/to/edm-init/denoiser_5000.pt
+```
+
+To continue denoising from a checkpoint, pass `--resume /path/to/edm-init/last.pt`
+and a larger total `--steps`. Keep the generator type and sigma parameters
+unchanged when resuming R-MGM. Uninitialized R-MGM runs still use the original
+generator and critic unless their config explicitly sets `generator_type=edm`.
 Sei uses a separate evaluation batch size of one by default to fit alongside
 the R-MGM networks on 11 GB GPUs. A runner smoke test may use
 `--max-valid-examples 32`; omit that flag for a full validation run.

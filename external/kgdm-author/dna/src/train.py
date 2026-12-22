@@ -106,6 +106,14 @@ class EMA:
             if n in self.shadow:
                 self.shadow[n].mul_(d).add_(p.detach(), alpha=1.0 - d)
 
+    def load_shadow(self, saved):
+        """Restore CPU-loaded EMA weights onto the live model's device."""
+        self.shadow = {
+            name: value.to(device=self.shadow[name].device,
+                           dtype=self.shadow[name].dtype).clone()
+            for name, value in saved.items()
+        }
+
     @torch.no_grad()
     def copy_to(self, target):
         sd = target.state_dict()
@@ -422,7 +430,7 @@ def run(cfg):
             if state["config"][field] != getattr(cfg, field):
                 raise ValueError(f"Cannot change {field} when resuming KGDM")
         backbone.load_state_dict(state["backbone"])
-        ema.shadow = state["ema"]
+        ema.load_shadow(state["ema"])
         opt.load_state_dict(state["optimizer"])
         sched.load_state_dict(state["scheduler"])
         best = state["best"]

@@ -10,6 +10,7 @@ from the paper. Each local replication must measure its own FID.
 | `author-1to1` | 1 | Independent | 2.27 (Table 2) |
 | `author-2to1` | 2 | Independent | 1.99 (Appendix D.2) |
 | `exact-1to1` | 1 | Minimum-cost assignment | |
+| `exact-2to1` | 2 | Minimum-cost assignment | |
 | `sinkhorn-1to1` | 1 | Balanced entropic plan, sampled by row | |
 
 All full training recipes use the author's DDPM++ preset, 20 Mimg of MGM
@@ -243,6 +244,18 @@ PNG in the first run directory. Each sample has an exact-OT row immediately
 above its Sinkhorn row, with matched latent inputs and training stages. Pass
 `--indices 0,1,2,3,4,5` to choose specific tile positions, together with
 `--rows 6`.
+
+### Two-to-one update-ratio screening
+
+The `exact-2to1` and `author-2to1` recipes use the same checkpoint, seed, and
+global batch as the 1:1 runs. A 3 Mimg screen performs about 11,719 generator
+updates and 23,438 critic updates. It is an early-training comparison; the
+20 Mimg result remains the matched full-budget endpoint. Use a distinct run
+label such as `ratio2-pilot3m` and the same evaluation schedule for both arms.
+The global OT coupling requires one complete batch per GPU. Two B200s have
+passed the 1:1 smoke check at 128 images per GPU. Four V100s would use 64
+images per GPU and require a new smoke check for available memory and CUDA
+compatibility before submitting the longer jobs.
 
 ## Pairing details
 

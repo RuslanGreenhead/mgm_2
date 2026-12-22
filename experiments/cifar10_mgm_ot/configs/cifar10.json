@@ -9,6 +9,7 @@
     "author-1to1": {"critic_steps": 1, "pairing": "independent", "checkout": "author"},
     "author-2to1": {"critic_steps": 2, "pairing": "independent", "checkout": "author"},
     "exact-1to1": {"critic_steps": 1, "pairing": "exact", "checkout": "ot"},
+    "exact-2to1": {"critic_steps": 2, "pairing": "exact", "checkout": "ot"},
     "sinkhorn-1to1": {
       "critic_steps": 1, "pairing": "sinkhorn", "checkout": "ot",
       "epsilon": 0.05, "iterations": 500

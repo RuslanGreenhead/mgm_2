@@ -13,6 +13,10 @@
     "sinkhorn-1to1": {
       "critic_steps": 1, "pairing": "sinkhorn", "checkout": "ot",
       "epsilon": 0.05, "iterations": 500
+    },
+    "sinkhorn-2to1": {
+      "critic_steps": 2, "pairing": "sinkhorn", "checkout": "ot",
+      "epsilon": 0.05, "iterations": 500
     }
   }
 }

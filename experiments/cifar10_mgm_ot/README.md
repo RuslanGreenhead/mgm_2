@@ -12,6 +12,7 @@ from the paper. Each local replication must measure its own FID.
 | `exact-1to1` | 1 | Minimum-cost assignment | |
 | `exact-2to1` | 2 | Minimum-cost assignment | |
 | `sinkhorn-1to1` | 1 | Balanced entropic plan, sampled by row | |
+| `sinkhorn-2to1` | 2 | Balanced entropic plan, sampled by row | |
 
 All full training recipes use the author's DDPM++ preset, 20 Mimg of MGM
 training (78,125 generator updates), global batch 256, the linear interpolant,
@@ -203,9 +204,11 @@ during training. Read its latest entries from a login terminal:
 tail -n 20 "$MGM_ROOT/runs/exact-1to1-seed565548478/progress.log"
 ```
 
-The `passes` column divides kimg by 50 because CIFAR-10 has 50,000 training
-images. Each joint update uses a fresh batch for the critic and generator, so
-15 counted passes consume about 30 dataset batches. FID is populated only at
+The `G passes` column divides kimg by 50 because CIFAR-10 has 50,000 training
+images. `data Mimg` and `data passes` count all fresh dataset batches: one for
+each critic update plus one for the generator update. At 2:1, 20 training Mimg
+means 20 Mimg on the generator clock and about 60 Mimg drawn from the dataset.
+FID is populated only at
 completed snapshot evaluations. Loss columns contain each tick’s training
 means, not held-out losses.
 
@@ -245,17 +248,33 @@ above its Sinkhorn row, with matched latent inputs and training stages. Pass
 `--indices 0,1,2,3,4,5` to choose specific tile positions, together with
 `--rows 6`.
 
-### Two-to-one update-ratio screening
+### Full two-to-one update-ratio comparison
 
-The `exact-2to1` and `author-2to1` recipes use the same checkpoint, seed, and
-global batch as the 1:1 runs. A 3 Mimg screen performs about 11,719 generator
-updates and 23,438 critic updates. It is an early-training comparison; the
-20 Mimg result remains the matched full-budget endpoint. Use a distinct run
-label such as `ratio2-pilot3m` and the same evaluation schedule for both arms.
-The global OT coupling requires one complete batch per GPU. Two B200s have
-passed the 1:1 smoke check at 128 images per GPU. Four V100s would use 64
-images per GPU and require a new smoke check for available memory and CUDA
-compatibility before submitting the longer jobs.
+The `author-2to1`, `exact-2to1`, and `sinkhorn-2to1` recipes keep the same
+checkpoint, seed, global batch, noise, and FID schedule as the 1:1 runs. The
+20 Mimg duration gives 78,125 generator updates and 156,250 critic updates.
+The data loader draws about 60 Mimg in total (1,200 CIFAR-10 passes). This is
+a matched generator-update budget, with roughly 50% more training steps than
+1:1. Each run has its own output directory and requests two B200 GPUs.
+
+```bash
+export MGM_PROJECT="$HOME/mgm_2"
+export MGM_ROOT="$HOME/cifar10"
+export MGM_PYTHON="$MGM_PROJECT/.venv-zhores-b200/bin/python"
+export MGM_JOB="$MGM_PROJECT/experiments/cifar10_mgm_ot/slurm/mgm.sbatch"
+mkdir -p "$MGM_ROOT/logs"
+for recipe in author-2to1 exact-2to1 sinkhorn-2to1; do
+  sbatch --account=hpc-3058 -p gpu-b200 -c 4 --mem=48G --gres=gpu:2 -t 2-00:00:00 \
+    -J "mgm-$recipe-full" -o "$MGM_ROOT/logs/mgm-$recipe-full-%j.out" \
+    "$MGM_JOB" train "$recipe" --gpus 2 --run-label full \
+    --checkpoint "$MGM_ROOT/warmup/network-snapshot-050176.pkl" \
+    --duration-mimg 20 --tick-kimg 50 --snapshot-ticks 10 --state-dump-ticks 20
+done
+```
+
+The `progress.log` file in each run directory reports both the MGM kimg clock
+and the total data drawn. The latter is derived from `training_options.json`;
+neither clock deduplicates CIFAR images across repeated passes.
 
 ## Pairing details
 

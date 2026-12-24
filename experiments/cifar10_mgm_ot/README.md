@@ -264,7 +264,7 @@ export MGM_PYTHON="$MGM_PROJECT/.venv-zhores-b200/bin/python"
 export MGM_JOB="$MGM_PROJECT/experiments/cifar10_mgm_ot/slurm/mgm.sbatch"
 mkdir -p "$MGM_ROOT/logs"
 for recipe in author-2to1 exact-2to1 sinkhorn-2to1; do
-  sbatch --account=hpc-3058 -p gpu-b200 -c 4 --mem=48G --gres=gpu:2 -t 18:00:00 \
+  sbatch --account=hpc-3058 -p gpu-b200 -c 4 --mem=48G --gres=gpu:2 -t 1-00:00:00 \
     -J "mgm-$recipe-full" -o "$MGM_ROOT/logs/mgm-$recipe-full-%j.out" \
     "$MGM_JOB" train "$recipe" --gpus 2 --run-label full \
     --checkpoint "$MGM_ROOT/warmup/network-snapshot-050176.pkl" \

@@ -52,8 +52,26 @@ def record_launch(output: Path, metadata: dict, resume: bool) -> None:
     record = output / "launch.json"
     if resume:
         require_file(record)
-        if json.loads(record.read_text()) != metadata:
+        previous = json.loads(record.read_text())
+        old_command = previous["command"]
+        new_command = metadata["command"]
+        old_duration = [arg for arg in old_command if arg.startswith("--duration=")]
+        new_duration = [arg for arg in new_command if arg.startswith("--duration=")]
+        if (len(old_duration) != 1 or len(new_duration) != 1
+                or {**previous, "command": [arg for arg in old_command if not arg.startswith("--duration=")]}
+                != {**metadata, "command": [arg for arg in new_command if not arg.startswith("--duration=")]}
+                or float(new_duration[0].split("=", 1)[1]) < float(old_duration[0].split("=", 1)[1])):
             raise ValueError(f"Resume settings differ from {record}")
+        states = [int(match.group(1)) for path in output.glob("training-state-*.pt")
+                  if (match := re.fullmatch(r"training-state-(\d+)\.pt", path.name))]
+        if not states:
+            raise ValueError(f"No resumable training state in {output}")
+        if float(new_duration[0].split("=", 1)[1]) * 1000 <= max(states):
+            raise ValueError("Resume duration must exceed the latest training-state kimg")
+        if previous != metadata:
+            with (output / "launch-history.jsonl").open("a") as stream:
+                stream.write(json.dumps(previous) + "\n")
+            record.write_text(json.dumps(metadata, indent=2) + "\n")
         return
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir()

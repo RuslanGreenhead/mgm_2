@@ -279,6 +279,34 @@ The `progress.log` file in each run directory reports both the MGM kimg clock
 and the total data drawn. The latter is derived from `training_options.json`;
 neither clock deduplicates CIFAR images across repeated passes.
 
+### Independent 2:1 seed-67 screen and extension
+
+The seed-565548478 independent 2:1 run took 20:52:37 for 20 Mimg on two
+B200s. A 12 Mimg screen is 60% of that training budget. Request 18 hours to
+allow for the author's additional early FID evaluations and runtime variation.
+Use a distinct run label and the author's default reporting cadence.
+
+```bash
+export MGM_PROJECT="$HOME/mgm_2"
+export MGM_ROOT="$HOME/cifar10"
+export MGM_PYTHON="$MGM_PROJECT/.venv-zhores-b200/bin/python"
+export MGM_JOB="$MGM_PROJECT/experiments/cifar10_mgm_ot/slurm/mgm.sbatch"
+mkdir -p "$MGM_ROOT/logs"
+sbatch --account=hpc-3058 -p gpu-b200 -c 4 --mem=48G --gres=gpu:2 -t 18:00:00 \
+  -J mgm-author-2to1-s67-12m -o "$MGM_ROOT/logs/mgm-author-2to1-s67-12m-%j.out" \
+  "$MGM_JOB" train author-2to1 --gpus 2 --seed 67 --run-label pilot12m \
+  --checkpoint "$MGM_ROOT/warmup/network-snapshot-050176.pkl" \
+  --duration-mimg 12 --tick-kimg 10 --snapshot-ticks 50 --state-dump-ticks 500
+```
+
+The completed pilot saves `training-state-012000.pt`. To continue the same
+run to 20 Mimg, repeat the command with `--duration-mimg 20 --resume`, keeping
+all other training arguments and the run label unchanged. The launcher permits
+only a duration increase and records the previous launch settings in
+`launch-history.jsonl`. The upstream state contains networks and optimizers but
+does not save RNG states, so this continuation is not an exact replay of an
+uninterrupted 20 Mimg run.
+
 ## Pairing details
 
 At each critic or generator optimizer update, the OT variants gather detached

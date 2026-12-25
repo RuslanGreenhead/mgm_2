@@ -215,10 +215,13 @@ means, not held-out losses.
 ### Full OT runs and fixed-noise comparisons
 
 The 0.75 Mimg pilot run directories already contain training states. Fresh
-20 Mimg runs use `--run-label full` to keep their outputs separate. A 50 kimg
-tick with snapshots every ten ticks evaluates FID-50K every 500 kimg; state
-dumps every twenty ticks allow resuming every 1 Mimg. Both OT runs use the same
-author checkpoint and seed, each on two B200 GPUs.
+20 Mimg runs use `--run-label full` to keep their outputs separate. For an
+author-cadence run, use 10 kimg ticks, snapshots every 50 ticks, and state
+dumps every 500 ticks. The author's early-snapshot rule additionally evaluates
+FID at ticks 10, 20, ..., 100 (roughly 100 to 1000 kimg). The previous full
+runs used 50 kimg ticks, snapshots every ten ticks, and state dumps every
+twenty ticks; they therefore lack those extra early FIDs. Both OT runs use the
+same author checkpoint and seed, each on two B200 GPUs.
 
 ```bash
 for recipe in exact-1to1 sinkhorn-1to1; do
@@ -226,7 +229,7 @@ for recipe in exact-1to1 sinkhorn-1to1; do
     -J "mgm-$recipe-full" -o "$MGM_ROOT/logs/mgm-$recipe-full-%j.out" \
     "$MGM_JOB" train "$recipe" --gpus 2 --run-label full \
     --checkpoint "$MGM_ROOT/warmup/network-snapshot-050176.pkl" \
-    --duration-mimg 20 --tick-kimg 50 --snapshot-ticks 10 --state-dump-ticks 20
+    --duration-mimg 20 --tick-kimg 10 --snapshot-ticks 50 --state-dump-ticks 500
 done
 ```
 
@@ -268,7 +271,7 @@ for recipe in author-2to1 exact-2to1 sinkhorn-2to1; do
     -J "mgm-$recipe-full" -o "$MGM_ROOT/logs/mgm-$recipe-full-%j.out" \
     "$MGM_JOB" train "$recipe" --gpus 2 --run-label full \
     --checkpoint "$MGM_ROOT/warmup/network-snapshot-050176.pkl" \
-    --duration-mimg 20 --tick-kimg 50 --snapshot-ticks 10 --state-dump-ticks 20
+    --duration-mimg 20 --tick-kimg 10 --snapshot-ticks 50 --state-dump-ticks 500
 done
 ```
 

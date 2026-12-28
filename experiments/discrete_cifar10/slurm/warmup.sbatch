@@ -19,7 +19,7 @@ fi
 nvidia-smi -L
 args=(--config "${CONFIG:-experiments/discrete_cifar10/configs/pilot.json}"
       --archive "$HOME/cifar10/raw/cifar-10-python.tar.gz"
-      --out "$HOME/cifar10/discrete/warmup"
+      --out "${OUT:-$HOME/cifar10/discrete/warmup}"
       --steps "${WARMUP_STEPS:?set WARMUP_STEPS}")
 if [[ -n "${RESUME:-}" ]]; then args+=(--resume "$RESUME"); fi
 PYTHONPATH=src:. "$CIFAR_PYTHON" -m torch.distributed.run --standalone --nproc_per_node=2 \

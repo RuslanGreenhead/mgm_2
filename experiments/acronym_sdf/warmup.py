@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -163,6 +164,9 @@ def _fit(args, rank, device):
     elif latest.exists() or best.exists():
         raise FileExistsError(f"Warmup already exists in {output}; use --resume")
     loss_sum, loss_count = 0.0, 0
+    interval_start = perf_counter()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     for step in range(step + 1, args.max_steps + 1):
         _, rotation, translation, sdf, scale = data.batch(args.batch_per_rank, rng)
         loss = denoising_loss(model, rotation, translation, sdf, scale, rng,
@@ -174,15 +178,28 @@ def _fit(args, rank, device):
         loss_count += 1
         if step % args.val_every and step != args.max_steps:
             continue
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        train_seconds = torch.tensor(perf_counter() - interval_start, device=device)
+        peak_memory = torch.tensor(
+            torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
+            device=device, dtype=torch.float64)
         totals = torch.tensor([loss_sum, loss_count], device=device, dtype=torch.float64)
         if args.world_size > 1:
             dist.all_reduce(totals)
+            dist.all_reduce(train_seconds, op=dist.ReduceOp.MAX)
+            dist.all_reduce(peak_memory, op=dist.ReduceOp.MAX)
         train_loss = (totals[0] / totals[1]).item()
+        train_updates = loss_count
         loss_sum, loss_count = 0.0, 0
         event = None
         if rank == 0:
+            validation_start = perf_counter()
             val_loss = validation_loss(raw_model, data, args.val_repeats,
                                        args.eval_batch, args.translation_weight, args.seed)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            validation_seconds = perf_counter() - validation_start
             improved = val_loss < best_loss
             if improved:
                 best_loss, best_step = val_loss, step
@@ -194,6 +211,10 @@ def _fit(args, rank, device):
             stop = step >= args.min_steps and stale >= args.patience
             snapshot = step % args.snapshot_every == 0 or step == args.max_steps or stop
             event = {"step": step, "train_loss": train_loss, "val_denoising_loss": val_loss,
+                     "train_updates": train_updates, "train_seconds": train_seconds.item(),
+                     "seconds_per_update": train_seconds.item() / train_updates,
+                     "validation_seconds": validation_seconds,
+                     "peak_gpu_allocated_gib": peak_memory.item() / 1024**3,
                      "best_val_loss": best_loss, "best_step": best_step,
                      "stale_evaluations": stale, "improved": improved, "progress": progress,
                      "snapshot": snapshot,
@@ -218,7 +239,9 @@ def _fit(args, rank, device):
                 checkpoint = output / f"step_{step:07d}.pt"
                 save_checkpoint(checkpoint, raw_model, optimizer, args, manifest_hash, step,
                                 best_loss, best_step, plateau_loss, stale, rank_states)
+                monitor_start = perf_counter()
                 event.update(monitor_snapshot(args, checkpoint, step))
+                event["monitor_seconds"] = perf_counter() - monitor_start
         if rank == 0:
             with history.open("a") as stream:
                 stream.write(json.dumps(event) + "\n")
@@ -226,11 +249,16 @@ def _fit(args, rank, device):
                                                 "best_val_loss": best_loss,
                                                 "stopped_on_plateau": event["stop"]})
             print(json.dumps({k: event[k] for k in ("step", "train_loss", "val_denoising_loss",
-                                                      "best_step", "snapshot", "stop")}), flush=True)
+                                                      "seconds_per_update", "validation_seconds",
+                                                      "peak_gpu_allocated_gib", "best_step",
+                                                      "snapshot", "stop")}), flush=True)
         if args.world_size > 1:
             dist.barrier()
         if event["stop"]:
             break
+        interval_start = perf_counter()
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
     return best if rank == 0 else None
 
 

@@ -41,9 +41,21 @@ PY
 
 "$MGM_PYTHON" -m rmgm.grasp.cli prepare \
   --grasps-root "$ACRONYM_ROOT/data/examples/grasps" \
-  --mesh-root "$ACRONYM_ROOT/data/examples/meshes" \
+  --mesh-root "$ACRONYM_ROOT/data/examples" \
   --out "$ACRONYM_ROOT/prepared" \
   --protocol within_object_heldout_pose --smoke-only
+"$MGM_PYTHON" - "$ACRONYM_ROOT/prepared" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+manifest = json.loads((root / "manifest.json").read_text())
+names = {item["category"] for item in manifest["objects"]}
+if names != {"Mug", "Table"} or manifest["missing_asset_count"]:
+    missing = json.loads((root / "missing_assets.json").read_text())
+    raise ValueError(f"Expected both meshes and grasps; found {names}, missing: {missing}")
+PY
 "$MGM_PYTHON" -m experiments.acronym_sdf.run prepare \
   --manifest "$ACRONYM_ROOT/prepared/manifest.json" \
   --out "$ACRONYM_ROOT/sdf_prepared"

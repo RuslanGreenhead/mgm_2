@@ -7,10 +7,14 @@ and one-cycle schedule. The author example scripts select `lsd` or `mf`; this
 arm explicitly selects the released multi-task `pcgrad` branch.
 The author source has two compatibility edits: removal of the SDF encoder's
 unconditional `.cuda()` call and preservation of pose dtype in its random prior.
-The common evaluator samples from a shared pose prior and uses the author's
-one-step update convention. RFM uses the same author velocity network and a
-flow-matching loss. R-MGM uses the same four-block SDF encoder and a comparable
-width/depth pose MLP, with its required denoiser/generator/critic output.
+The evaluator uses the same held-out poses, pose frame, and metrics for all
+methods. RMF-MT and RFM start from Haar rotations and unit Gaussian
+translations; R-MGM starts from its fixed-noise EDM prior at sigma 2.5.
+RFM uses the author velocity network and a flow-matching loss. R-MGM uses the
+same four-block SDF encoder and a comparable width/depth pose MLP, with its
+required denoiser/generator/critic output. The RMF-MT arm uses author model
+and loss modules inside our matched-data training loop; it is not an unchanged
+run of an author training script.
 
 The old point-cloud `experiments/acronym` protocol is deprecated. Its
 `rmf_mt` row is a local loss adaptation and must not be reported as the native

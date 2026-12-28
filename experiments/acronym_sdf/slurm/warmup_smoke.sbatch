@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+
+set -euo pipefail
+
+: "${MGM_PROJECT:?Set MGM_PROJECT to the mgm_2 checkout}"
+: "${MGM_PYTHON:?Set MGM_PYTHON to the V100-compatible Python executable}"
+
+ACRONYM_ROOT="${ACRONYM_ROOT:-$HOME/acronym}"
+SMOKE_OUT="${SMOKE_OUT:-$ACRONYM_ROOT/sdf_runs/warmup_gpu_smoke}"
+cd "$MGM_PROJECT"
+export PYTHONPATH="$MGM_PROJECT/src:$MGM_PROJECT"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+
+nvidia-smi -L
+"$MGM_PYTHON" - <<'PY'
+import torch
+assert torch.cuda.is_available(), "PyTorch cannot use CUDA"
+assert torch.cuda.device_count() == 4, "Expected four visible GPUs"
+for index in range(4):
+    print(index, torch.cuda.get_device_name(index), flush=True)
+PY
+
+"$MGM_PYTHON" -m rmgm.grasp.cli prepare \
+  --grasps-root "$ACRONYM_ROOT/data/examples/grasps" \
+  --mesh-root "$ACRONYM_ROOT/data/examples/meshes" \
+  --out "$ACRONYM_ROOT/prepared" \
+  --protocol within_object_heldout_pose --smoke-only
+"$MGM_PYTHON" -m experiments.acronym_sdf.run prepare \
+  --manifest "$ACRONYM_ROOT/prepared/manifest.json" \
+  --out "$ACRONYM_ROOT/sdf_prepared"
+"$MGM_PYTHON" - "$ACRONYM_ROOT/sdf_prepared/manifest.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+manifest = json.loads(Path(sys.argv[1]).read_text())
+names = {item["id"].split("_")[0] for item in manifest["objects"]}
+assert names == {"Mug", "Table"}, f"Expected Mug and Table, found {names}"
+assert manifest["protocol"] == "within_object_heldout_pose"
+PY
+
+"$MGM_PYTHON" -m torch.distributed.run --standalone --nproc_per_node=4 \
+  -m experiments.acronym_sdf.warmup \
+  --manifest "$ACRONYM_ROOT/sdf_prepared/manifest.json" \
+  --official-gripper "$ACRONYM_ROOT/data/franka_gripper_collision_mesh.stl" \
+  --out "$SMOKE_OUT" --width 512 --batch-per-rank 32 \
+  --max-steps 2 --min-steps 2 --val-every 1 --snapshot-every 1 \
+  --val-repeats 1 --eval-samples 8 --collision-samples 4 --figure-draws 8

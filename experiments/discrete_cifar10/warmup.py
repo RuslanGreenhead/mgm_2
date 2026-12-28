@@ -83,7 +83,7 @@ def main():
     optimizer = torch.optim.Adam(model.parameters(), lr=config["warmup_lr"])
     step = 0
     if args.resume:
-        state = torch.load(args.resume, map_location=device, weights_only=True)
+        state = torch.load(args.resume, map_location="cpu", weights_only=True)
         if state["config"] != config:
             raise ValueError("Warmup configuration mismatch")
         model.load_state_dict(state["denoiser"])

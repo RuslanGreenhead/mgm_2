@@ -44,6 +44,8 @@ def rng_state() -> dict:
 
 
 def restore_rng(state: dict):
-    torch.set_rng_state(state["cpu"])
+    # Checkpoints may have been loaded onto CUDA; RNG setters require CPU bytes.
+    torch.set_rng_state(state["cpu"].to(device="cpu", dtype=torch.uint8))
     if state["cuda"] is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
+        torch.cuda.set_rng_state_all([item.to(device="cpu", dtype=torch.uint8)
+                                      for item in state["cuda"]])

@@ -41,7 +41,7 @@ def main():
             model.generator.load_state_dict(state["denoiser"])
             model.ema.load_state_dict(state["denoiser"])
     if args.resume:
-        state = torch.load(args.resume, map_location=device, weights_only=True)
+        state = torch.load(args.resume, map_location="cpu", weights_only=True)
         if state["method"] != args.method:
             raise ValueError("Checkpoint method mismatch")
         model.load_state_dict(state["model"])

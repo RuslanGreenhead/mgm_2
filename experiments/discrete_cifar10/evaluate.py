@@ -9,7 +9,7 @@ import scipy.linalg
 import torch
 
 from rmgm.discrete_cifar10.geometry import decode
-from rmgm.discrete_cifar10.networks import Generator
+from experiments.discrete_cifar10.sampling import indexed_noise, load_generator
 
 
 def main():
@@ -23,22 +23,17 @@ def main():
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     device = torch.device(args.device)
-    state = torch.load(args.checkpoint, map_location=device, weights_only=True)["model"]
-    config = state["config"]
-    model = Generator(config["base"], config["dropout"], config["sigma_data"],
-                      config["sigma_init"]).to(device).eval()
-    model.load_state_dict(state["ema"])
+    model, kind, step = load_generator(args.checkpoint, device)
     detector = torch.jit.load(args.detector, map_location=device).eval()
     with np.load(args.reference) as reference:
         real_mean, real_cov = reference["mu"], reference["sigma"]
-    rng = torch.Generator(device=device).manual_seed(args.seed)
     sum_features = torch.zeros(2048, device=device, dtype=torch.float64)
     outer = torch.zeros(2048, 2048, device=device, dtype=torch.float64)
     probabilities = []
     with torch.no_grad():
         for start in range(0, args.samples, args.batch):
             n = min(args.batch, args.samples - start)
-            noise = torch.randn((n, 3, 32, 32), device=device, generator=rng)
+            noise = indexed_noise(args.seed, range(start, start + n), device)
             images = decode(model(noise))
             features = detector(images, return_features=True).double()
             logits = detector(images).float()
@@ -56,7 +51,8 @@ def main():
         scores.append(torch.exp((part * (part.clamp_min(1e-12).log()
                                           - marginal.clamp_min(1e-12).log())).sum(-1).mean()))
     scores = torch.stack(scores)
-    print(json.dumps({"checkpoint": str(args.checkpoint), "samples": args.samples,
+    print(json.dumps({"checkpoint": str(args.checkpoint), "kind": kind, "step": step,
+                      "samples": args.samples,
                       "seed": args.seed, "fid": fid, "is": float(scores.mean()),
                       "is_split_std": float(scores.std(unbiased=False))}))
 

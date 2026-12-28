@@ -53,8 +53,26 @@ identical no-warmup run is the control. R-WGF uses `train.py --method rwgf`.
 
 `evaluate.py` requires a pinned local TorchScript Inception detector and
 training-set FID `.npz` with `mu` and `sigma`. It argmax decodes EMA samples.
+It also accepts a warmup `denoiser_*.pt` checkpoint and evaluates its direct
+one-step generator output at `sigma_init`. This warmup FID describes sample
+quality before R-MGM training; use downstream R-MGM FID to select warmup length.
 Use 5,000 fixed-seed draws for checkpoint selection and five *new* 50,000-draw
 seeds for final FID and IS. Record the exact detector and reference checksums.
+`sample_grid.py` makes checkpoint columns with the same selected image indices
+as rows. FID and grid sampling use an independent NumPy PCG64 stream for each
+`(seed, index)` pair, so an index from an evaluated panel can be regenerated
+without depending on batch size. For example:
+
+```bash
+PYTHONPATH=src:. python -m experiments.discrete_cifar10.sample_grid \
+  --checkpoints /path/to/denoiser_0002000.pt /path/to/denoiser_0004000.pt \
+  --indices 0,7,42,105 --seed 2024 --out /path/to/warmup_grid.png \
+  --save-images
+```
+
+The command also writes a JSON manifest with the seed, indices, and checkpoint
+steps. These indices refer to **our discrete sampler**; they do not identify
+tiles in the older continuous MGM/OT grids, which used a different generator.
 Only `hellinger` and `rgb` R-WGF features are enabled in the pilot config;
 the `dino` feature requires a local frozen TorchScript DINOv2 extractor and
 must be configured before a paper-faithful baseline run.

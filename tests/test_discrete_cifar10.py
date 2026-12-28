@@ -4,6 +4,7 @@ import torch
 
 from rmgm.discrete_cifar10.geometry import decode, inner, path, target
 from rmgm.discrete_cifar10.networks import Generator
+from experiments.discrete_cifar10.sampling import indexed_noise
 
 
 def test_product_geodesic_and_tangent():
@@ -16,3 +17,12 @@ def test_product_geodesic_and_tangent():
     assert torch.allclose((point * velocity).sum(2), torch.zeros_like(labels).float(), atol=1e-5)
     assert torch.isfinite(inner(velocity, velocity))
     assert torch.equal(decode(end), labels.to(torch.uint8))
+
+
+def test_indexed_latents_ignore_batch_boundaries():
+    device = torch.device("cpu")
+    together = indexed_noise(2024, [2, 7, 13], device)
+    separate = torch.cat([indexed_noise(2024, [index], device)
+                          for index in (2, 7, 13)])
+    assert torch.equal(together, separate)
+    assert not torch.equal(together[0], indexed_noise(2025, [2], device)[0])

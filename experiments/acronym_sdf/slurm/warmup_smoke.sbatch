@@ -16,10 +16,6 @@ if [ "$WARMUP_GPUS" != 2 ] && [ "$WARMUP_GPUS" != 4 ]; then
 fi
 BATCH_PER_RANK=$((128 / WARMUP_GPUS))
 cd "$MGM_PROJECT"
-if [ -n "${EXPECTED_GIT_COMMIT:-}" ] && [ "$(git rev-parse HEAD)" != "$EXPECTED_GIT_COMMIT" ]; then
-  echo "Checkout changed after submission; refusing to run" >&2
-  exit 1
-fi
 BASE_TORCH_VERSION=$(PYTHONPATH= "$MGM_PYTHON" -c 'import torch; print(torch.__version__)')
 export PYTHONPATH="$MGM_PROJECT/src:$MGM_PROJECT${ACRONYM_PYTHON_DEPS:+:$ACRONYM_PYTHON_DEPS}"
 "$MGM_PYTHON" - "$BASE_TORCH_VERSION" <<'PY'

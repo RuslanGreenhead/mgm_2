@@ -10,6 +10,10 @@ set -euo pipefail
 ACRONYM_ROOT="${ACRONYM_ROOT:-$HOME/acronym}"
 SMOKE_OUT="${SMOKE_OUT:-$ACRONYM_ROOT/sdf_runs/warmup_gpu_smoke}"
 cd "$MGM_PROJECT"
+if [ -n "${EXPECTED_GIT_COMMIT:-}" ] && [ "$(git rev-parse HEAD)" != "$EXPECTED_GIT_COMMIT" ]; then
+  echo "Checkout changed after submission; refusing to run" >&2
+  exit 1
+fi
 export PYTHONPATH="$MGM_PROJECT/src:$MGM_PROJECT"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 

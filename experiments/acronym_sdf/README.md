@@ -76,6 +76,17 @@ monitoring. Use the test split only after choosing the joint-training run.
 
 ## Two-object pilot
 
+`slurm/rmgm_pilot.sbatch` runs the basic R-MGM arm from the completed EDM
+`denoiser_best.pt`: 500 critic-only updates followed by 5,000 generator
+updates, each paired with five critic updates. The critic alone receives 0.02
+path noise. Step zero is the post-critic-warmup generator. With `--monitor`,
+the runner evaluates fixed validation samples every 500 generator updates,
+keeps `step_XXXXXXX.pt` and paired Mug/Table figures at those steps, and
+updates `best_val_mmd.pt` by the mean Mug/Table validation MMD². `last.pt`
+is the resumable checkpoint and `latest.pt` points to it. The full run may
+resume the pilot with a larger `--iterations` limit; the R-MGM optimizer has
+no horizon-dependent schedule.
+
 Run from the repository root after installing the author's grasp dependencies
 (`external/riemannian-meanflow-author/grasp/pyproject.toml`) and RoMa:
 

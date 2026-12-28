@@ -133,6 +133,14 @@ def main():
     train.add_argument("--ot-epsilon", type=float, default=0.5)
     train.add_argument("--lr", type=float, default=2e-4)
     train.add_argument("--save-every", type=int, default=500)
+    train.add_argument("--monitor", action="store_true", help="Evaluate and render held-out proposals during training")
+    train.add_argument("--official-gripper", help="Collision mesh required for monitored validation")
+    train.add_argument("--val-every", type=int, default=500)
+    train.add_argument("--snapshot-every", type=int, default=500)
+    train.add_argument("--eval-samples", type=int, default=512)
+    train.add_argument("--collision-samples", type=int, default=100)
+    train.add_argument("--figure-draws", type=int, default=48)
+    train.add_argument("--eval-seed", type=int, default=96231)
     ev = sub.add_parser("evaluate")
     ev.add_argument("--manifest", required=True)
     ev.add_argument("--checkpoint", required=True)
@@ -145,6 +153,16 @@ def main():
     ev.add_argument("--seed", type=int, default=96231)
     ev.add_argument("--device", default="cpu")
     args = parser.parse_args()
+    if args.command == "train" and args.monitor:
+        counts = (args.save_every, args.val_every, args.snapshot_every,
+                  args.eval_samples, args.collision_samples, args.figure_draws)
+        if not args.official_gripper or not Path(args.official_gripper).is_file():
+            parser.error("Monitored training requires an existing --official-gripper mesh")
+        if min(counts) < 1 or args.eval_samples < 2 or args.val_every % args.save_every or \
+                args.snapshot_every % args.val_every or \
+                (args.method.startswith("mgm") and args.critic_warmup < 1):
+            parser.error("Use positive monitor sizes, >=2 evaluation samples, "
+                         "val_every divisible by save_every, and snapshot_every divisible by val_every")
     if args.command == "prepare":
         result = prepare(args.manifest, args.out, args.sdf_size)
         print(json.dumps({"objects": len(result["objects"]), "manifest": str(Path(args.out) / "manifest.json")}))

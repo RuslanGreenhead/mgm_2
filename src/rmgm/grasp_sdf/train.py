@@ -1,7 +1,10 @@
 """Matched SDF grasp training: native RMF-MT and manifold R-MGM/RFM."""
 
 import copy
+import argparse
 import json
+import shutil
+import time
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +16,52 @@ from rmgm.grasp.ot import paired_targets
 from rmgm.grasp.data import sha256, write_json
 from .data import SDFData, author_imports
 from .models import PoseDenoiser, critic_residual, denoising_loss, generator
+
+
+def save_training_checkpoint(path, payload):
+    """Replace a resumable checkpoint only after the new file is complete."""
+    temporary = path.with_name(path.name + ".tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
+
+
+def keep_checkpoint(source, destination):
+    """Preserve the model and optimizer state at one validation step."""
+    temporary = destination.with_name(destination.name + ".tmp")
+    shutil.copyfile(source, temporary)
+    temporary.replace(destination)
+
+
+def monitor_checkpoint(args, checkpoint, iteration, make_figures):
+    """Evaluate fixed validation draws and optionally render both objects."""
+    from experiments.acronym_sdf.run import evaluate
+    from experiments.acronym_sdf.visualize import GraspStyle, render_grasp_grid
+
+    folder = Path(args.out) / "snapshots" / f"step_{iteration:07d}"
+    folder.mkdir(parents=True, exist_ok=True)
+    report = evaluate(argparse.Namespace(
+        checkpoint=str(checkpoint), manifest=args.manifest,
+        out=str(folder / "val_metrics.json"), split="val", samples=args.eval_samples,
+        collision_samples=args.collision_samples, official_gripper=args.official_gripper,
+        steps=1, seed=args.eval_seed, device="cpu"))
+    if not report["metrics"]:
+        raise ValueError("No held-out poses were available for joint-training validation")
+    score = float(np.mean([item["mmd2_unbiased_four_kernel"] for item in report["metrics"]]))
+    if not np.isfinite(score):
+        raise FloatingPointError("Non-finite validation MMD")
+    figures = {}
+    if make_figures:
+        available = {obj["id"].split("_")[0].lower()
+                     for obj in json.loads(Path(args.manifest).read_text())["objects"]}
+        for name, azimuth in (("mug", -20.0), ("table", -58.0)):
+            if name not in available:
+                continue
+            target = folder / f"{name}_reference_vs_generated.png"
+            render_grasp_grid(args.manifest, None, name, target,
+                              draws=args.figure_draws, seed=args.eval_seed,
+                              style=GraspStyle(azimuth=azimuth), checkpoint=checkpoint)
+            figures[name] = str(target)
+    return {"val_mmd2_mean": score, "metrics": report["metrics"], "figures": figures}
 
 
 def native_model(width, batch):
@@ -107,14 +156,22 @@ def fit(args):
         critic_opt = torch.optim.Adam(critic.parameters(), lr=args.lr)
         pairing = {"mgm": "independent", "mgm_ot_exact": "exact",
                    "mgm_ot_sinkhorn": "sinkhorn"}[args.method]
+        warmup_critic_loss = 0.0
         if not args.resume:
-            for _ in range(args.critic_warmup):
+            for warmup_step in range(1, args.critic_warmup + 1):
                 batch = data.batch(args.batch, rng)
                 loss = mgm_loss(model, critic, batch, rng, True, pairing,
                                 args.translation_weight, args.critic_noise, args.ot_epsilon)
                 critic_opt.zero_grad(set_to_none=True)
                 loss.backward()
                 critic_opt.step()
+                critic_value = float(loss.detach())
+                if not np.isfinite(critic_value):
+                    raise FloatingPointError("Non-finite critic warmup loss")
+                warmup_critic_loss += critic_value
+                if args.monitor and (warmup_step % 100 == 0 or warmup_step == args.critic_warmup):
+                    print(json.dumps({"phase": "critic_warmup", "step": warmup_step,
+                                      "critic_loss_mean": warmup_critic_loss / warmup_step}), flush=True)
     if args.method == "rmf_mt_native":
         # Match the released Lightning optimizer and one-cycle schedule.
         from src.models.pcgrad import PCGrad
@@ -133,14 +190,21 @@ def fit(args):
         pcgrad = None
     start = 0
     checkpoint_path = output / "last.pt"
+    latest_alias = output / "latest.pt"
+    history = output / "history.jsonl"
+    best_score, best_step = float("inf"), None
     if args.resume:
         saved = torch.load(checkpoint_path, map_location=args.device, weights_only=False)
         if saved["method"] != args.method or saved["manifest_sha256"] != sha256(args.manifest):
             raise ValueError("Resume method or dataset mismatch")
-        for key in ("seed", "width", "batch", "lr", "translation_weight", "critic_steps",
-                    "critic_noise", "ot_epsilon", "iterations"):
+        for key in ("seed", "width", "batch", "lr", "translation_weight", "critic_warmup", "critic_steps",
+                    "critic_noise", "ot_epsilon"):
             if saved["config"][key] != getattr(args, key):
                 raise ValueError(f"Resume configuration changed: {key}")
+        if args.iterations < saved["step"]:
+            raise ValueError("Requested iteration limit precedes the saved checkpoint")
+        if scheduler and saved["config"]["iterations"] != args.iterations:
+            raise ValueError("The native RMF-MT learning-rate schedule requires the original iteration limit")
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         if scheduler:
@@ -148,14 +212,83 @@ def fit(args):
         if critic:
             critic.load_state_dict(saved["critic"])
             critic_opt.load_state_dict(saved["critic_optimizer"])
-        rng.set_state(saved["rng"])
-        torch.set_rng_state(saved["torch_rng"])
+        rng.set_state(saved["rng"].cpu())
+        torch.set_rng_state(saved["torch_rng"].cpu())
         np.random.set_state(saved["numpy_rng"])
         if str(args.device).startswith("cuda"):
-            torch.cuda.set_rng_state(saved["cuda_rng"], args.device)
+            torch.cuda.set_rng_state(saved["cuda_rng"].cpu(), args.device)
         start = saved["step"]
+        if history.exists():
+            kept = [line for line in history.read_text().splitlines()
+                    if json.loads(line)["step"] <= start]
+            history.write_text("\n".join(kept) + ("\n" if kept else ""))
+            for line in kept:
+                event = json.loads(line)
+                score = event.get("val_mmd2_mean")
+                if score is not None and score < best_score:
+                    best_score, best_step = score, event["step"]
     elif checkpoint_path.exists():
         raise FileExistsError(f"Run exists; use --resume: {checkpoint_path}")
+    if not latest_alias.exists() and not latest_alias.is_symlink():
+        latest_alias.symlink_to(checkpoint_path.name)
+
+    def record(iteration, generator_loss, critic_loss, generator_updates, critic_updates, train_seconds):
+        nonlocal best_score, best_step
+        checkpoint = {"method": args.method, "step": iteration, "model": model.state_dict(),
+                      "critic": critic.state_dict() if critic else None,
+                      "optimizer": optimizer.state_dict(),
+                      "scheduler": scheduler.state_dict() if scheduler else None,
+                      "critic_optimizer": critic_opt.state_dict() if critic else None,
+                      "rng": rng.get_state(), "torch_rng": torch.get_rng_state(),
+                      "numpy_rng": np.random.get_state(),
+                      "cuda_rng": torch.cuda.get_rng_state(args.device)
+                      if str(args.device).startswith("cuda") else None,
+                      "config": vars(args), "manifest_sha256": sha256(args.manifest)}
+        save_training_checkpoint(checkpoint_path, checkpoint)
+        permanent = args.monitor and (iteration == 0 or
+                                      iteration % args.snapshot_every == 0 or
+                                      iteration == args.iterations)
+        selected = output / f"step_{iteration:07d}.pt" if permanent else checkpoint_path
+        if permanent:
+            keep_checkpoint(checkpoint_path, selected)
+        event = {"step": iteration, "generator_loss": generator_loss,
+                 "critic_loss": critic_loss, "generator_updates": generator_updates,
+                 "critic_updates": critic_updates, "train_seconds": train_seconds}
+        validate = args.monitor and (iteration == 0 or iteration % args.val_every == 0 or
+                                     iteration == args.iterations)
+        if validate:
+            started = time.perf_counter()
+            event.update(monitor_checkpoint(args, selected, iteration, permanent))
+            event["monitor_seconds"] = time.perf_counter() - started
+            if event["val_mmd2_mean"] < best_score:
+                best_score, best_step = event["val_mmd2_mean"], iteration
+                keep_checkpoint(checkpoint_path, output / "best_val_mmd.pt")
+        event["best_val_mmd2"] = best_score if np.isfinite(best_score) else None
+        event["best_step"] = best_step
+        with history.open("a") as stream:
+            stream.write(json.dumps(event) + "\n")
+        write_json(output / "status.json", {"step": iteration, "method": args.method,
+                                             "native_author_pipeline": args.method == "rmf_mt_native",
+                                             "generator_loss": generator_loss,
+                                             "critic_loss": critic_loss,
+                                             "best_val_mmd2": event["best_val_mmd2"],
+                                             "best_step": best_step})
+        print(json.dumps({key: event[key] for key in
+                          ("step", "generator_loss", "critic_loss", "val_mmd2_mean",
+                           "best_step") if key in event}), flush=True)
+        # CPU evaluation constructs models; keep the training RNG streams untouched.
+        rng.set_state(checkpoint["rng"].cpu())
+        torch.set_rng_state(checkpoint["torch_rng"].cpu())
+        np.random.set_state(checkpoint["numpy_rng"])
+        if str(args.device).startswith("cuda"):
+            torch.cuda.set_rng_state(checkpoint["cuda_rng"].cpu(), args.device)
+
+    if args.monitor and not args.resume and is_mgm:
+        record(0, None, warmup_critic_loss / args.critic_warmup,
+               0, args.critic_warmup, 0.0)
+    generator_sum = critic_sum = 0.0
+    generator_count = critic_count = 0
+    interval_start = time.perf_counter()
     for iteration in range(start + 1, args.iterations + 1):
         if is_mgm:
             for _ in range(args.critic_steps):
@@ -164,6 +297,11 @@ def fit(args):
                 critic_opt.zero_grad(set_to_none=True)
                 loss_c.backward()
                 critic_opt.step()
+                critic_value = float(loss_c.detach())
+                if not np.isfinite(critic_value):
+                    raise FloatingPointError("Non-finite critic loss")
+                critic_sum += critic_value
+                critic_count += 1
             critic.requires_grad_(False)
             loss = mgm_loss(model, critic, data.batch(args.batch, rng), rng, False,
                             pairing, args.translation_weight, args.critic_noise, args.ot_epsilon)
@@ -183,25 +321,24 @@ def fit(args):
         if args.method == "rmf_mt_native":
             torch.nn.utils.clip_grad_norm_(model.parameters(), model.config.training.gradient_clip_val)
         optimizer.step()
+        generator_value = float(loss.detach())
+        if not np.isfinite(generator_value):
+            raise FloatingPointError("Non-finite generator loss")
+        generator_sum += generator_value
+        generator_count += 1
         if scheduler:
             scheduler.step()
         if is_mgm:
             critic.requires_grad_(True)
         if iteration % args.save_every == 0 or iteration == args.iterations:
-            checkpoint = {"method": args.method, "step": iteration, "model": model.state_dict(),
-                          "critic": critic.state_dict() if critic else None,
-                          "optimizer": optimizer.state_dict(),
-                          "scheduler": scheduler.state_dict() if scheduler else None,
-                          "critic_optimizer": critic_opt.state_dict() if critic else None,
-                          "rng": rng.get_state(), "torch_rng": torch.get_rng_state(),
-                          "numpy_rng": np.random.get_state(),
-                          "cuda_rng": torch.cuda.get_rng_state(args.device) if str(args.device).startswith("cuda") else None,
-                          "config": vars(args), "manifest_sha256": sha256(args.manifest)}
-            temporary = output / "last.tmp.pt"
-            torch.save(checkpoint, temporary)
-            temporary.replace(checkpoint_path)
-            write_json(output / "status.json", {"step": iteration, "loss": float(loss.detach()),
-                        "method": args.method, "native_author_pipeline": args.method == "rmf_mt_native"})
+            if str(args.device).startswith("cuda"):
+                torch.cuda.synchronize(args.device)
+            record(iteration, generator_sum / generator_count,
+                   critic_sum / critic_count if critic_count else None,
+                   generator_count, critic_count, time.perf_counter() - interval_start)
+            generator_sum = critic_sum = 0.0
+            generator_count = critic_count = 0
+            interval_start = time.perf_counter()
     return output / "last.pt"
 
 

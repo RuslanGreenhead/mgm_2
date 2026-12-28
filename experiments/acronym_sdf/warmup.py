@@ -54,11 +54,12 @@ def rank_rng_state(rng, device):
 
 
 def restore_rng_state(state, rng, device):
-    rng.set_state(state["data"])
-    torch.set_rng_state(state["torch"])
+    """Restore RNG bytes on CPU even when torch.load mapped the checkpoint to CUDA."""
+    rng.set_state(state["data"].cpu())
+    torch.set_rng_state(state["torch"].cpu())
     np.random.set_state(state["numpy"])
     if device.type == "cuda":
-        torch.cuda.set_rng_state(state["cuda"], device)
+        torch.cuda.set_rng_state(state["cuda"].cpu(), device)
 
 
 def save_checkpoint(path, model, optimizer, args, manifest_hash, step, best_loss,

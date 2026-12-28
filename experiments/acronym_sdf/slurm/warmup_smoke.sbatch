@@ -5,7 +5,7 @@
 set -euo pipefail
 
 : "${MGM_PROJECT:?Set MGM_PROJECT to the mgm_2 checkout}"
-: "${MGM_PYTHON:?Set MGM_PYTHON to the allocated GPU's Python executable}"
+: "${MGM_PYTHON:?Set MGM_PYTHON to the GPU compatible Python executable}"
 
 ACRONYM_ROOT="${ACRONYM_ROOT:-$HOME/acronym}"
 SMOKE_OUT="${SMOKE_OUT:-$ACRONYM_ROOT/sdf_runs/warmup_gpu_smoke}"

@@ -37,6 +37,9 @@ Start with a short two-GPU smoke run before choosing the long warmup budget.
 `OUT` directory for it. The first nominal training pass is 383 updates over
 the 49,000-image training subset. A 20-update sizing run is enough to check
 memory and step time before resuming to a longer budget.
+`configs/pilot_b256.json` tests global batch 256 (128 per GPU), matching the
+earlier Euclidean MGM joint-training batch. It needs 192 updates for one
+nominal pass over the 49,000-image subset. Size it with 20 steps first.
 
 The current warmup adds Gaussian noise to normalized 3-channel RGB values and
 uses EDM preconditioning. It trains the categorical logistic head through an

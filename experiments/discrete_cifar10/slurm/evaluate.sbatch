@@ -8,7 +8,10 @@
 #SBATCH --time=04:00:00
 set -euo pipefail
 cd "$HOME/mgm_2"
-PYTHONPATH=src:. "$HOME/cifar10/venv-b200/bin/python" -m experiments.discrete_cifar10.evaluate \
+CIFAR_PYTHON="${CIFAR_PYTHON:-$HOME/cifar10/venv-b200/bin/python}"
+if [[ ! -x "$CIFAR_PYTHON" ]]; then echo "Missing Python environment: $CIFAR_PYTHON" >&2; exit 1; fi
+"$CIFAR_PYTHON" -c 'import torch; assert torch.cuda.is_available(), "CUDA unavailable"'
+PYTHONPATH=src:. "$CIFAR_PYTHON" -m experiments.discrete_cifar10.evaluate \
   --checkpoint "${CHECKPOINT:?set CHECKPOINT}" \
   --detector "${DETECTOR:?set DETECTOR}" \
   --reference "${REFERENCE:?set REFERENCE}" \

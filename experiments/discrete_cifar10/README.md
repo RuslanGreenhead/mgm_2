@@ -25,7 +25,10 @@ PYTHONPATH=src:. .venv/bin/python -m experiments.discrete_cifar10.train \
 ```
 
 For an HPC warmup, set `WARMUP_STEPS` and submit `slurm/warmup.sbatch` after
-confirming the archive, Python environment and GPU memory. The Slurm script
+confirming the archive and Python environment. The default Python is
+`$HOME/cifar10/venv-b200/bin/python`, following the earlier MGM/OT runbook;
+set `CIFAR_PYTHON` to another CUDA-enabled Python if that environment is absent.
+The Slurm scripts check the selected interpreter before starting. The warmup script
 uses `torchrun` on two B200 GPUs; `batch_size` is **global** and is split between
 the two ranks. `--resume` accepts `last.pt`; checkpoints contain model,
 optimizer, per-rank RNG and exact update count. Resume with the same rank count.

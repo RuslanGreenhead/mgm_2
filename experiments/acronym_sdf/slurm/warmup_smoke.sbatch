@@ -14,7 +14,16 @@ if [ -n "${EXPECTED_GIT_COMMIT:-}" ] && [ "$(git rev-parse HEAD)" != "$EXPECTED_
   echo "Checkout changed after submission; refusing to run" >&2
   exit 1
 fi
+BASE_TORCH_VERSION=$(PYTHONPATH= "$MGM_PYTHON" -c 'import torch; print(torch.__version__)')
 export PYTHONPATH="$MGM_PROJECT/src:$MGM_PROJECT${ACRONYM_PYTHON_DEPS:+:$ACRONYM_PYTHON_DEPS}"
+"$MGM_PYTHON" - "$BASE_TORCH_VERSION" <<'PY'
+import sys
+import torch
+
+assert torch.__version__ == sys.argv[1], (
+    f"Dependency overlay changed Torch from {sys.argv[1]} to {torch.__version__}"
+)
+PY
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 
 nvidia-smi -L

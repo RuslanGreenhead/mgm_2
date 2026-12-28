@@ -5,10 +5,16 @@
 set -euo pipefail
 
 : "${MGM_PROJECT:?Set MGM_PROJECT to the mgm_2 checkout}"
-: "${MGM_PYTHON:?Set MGM_PYTHON to the V100-compatible Python executable}"
+: "${MGM_PYTHON:?Set MGM_PYTHON to the allocated GPU's Python executable}"
 
 ACRONYM_ROOT="${ACRONYM_ROOT:-$HOME/acronym}"
 SMOKE_OUT="${SMOKE_OUT:-$ACRONYM_ROOT/sdf_runs/warmup_gpu_smoke}"
+WARMUP_GPUS="${WARMUP_GPUS:-2}"
+if [ "$WARMUP_GPUS" != 2 ] && [ "$WARMUP_GPUS" != 4 ]; then
+  echo "WARMUP_GPUS must be 2 or 4" >&2
+  exit 1
+fi
+BATCH_PER_RANK=$((128 / WARMUP_GPUS))
 cd "$MGM_PROJECT"
 if [ -n "${EXPECTED_GIT_COMMIT:-}" ] && [ "$(git rev-parse HEAD)" != "$EXPECTED_GIT_COMMIT" ]; then
   echo "Checkout changed after submission; refusing to run" >&2
@@ -27,11 +33,13 @@ PY
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 
 nvidia-smi -L
-"$MGM_PYTHON" - <<'PY'
+"$MGM_PYTHON" - "$WARMUP_GPUS" <<'PY'
+import sys
 import torch
 assert torch.cuda.is_available(), "PyTorch cannot use CUDA"
-assert torch.cuda.device_count() == 4, "Expected four visible GPUs"
-for index in range(4):
+expected = int(sys.argv[1])
+assert torch.cuda.device_count() == expected, f"Expected {expected} visible GPUs"
+for index in range(expected):
     print(index, torch.cuda.get_device_name(index), flush=True)
 PY
 
@@ -54,10 +62,10 @@ assert names == {"Mug", "Table"}, f"Expected Mug and Table, found {names}"
 assert manifest["protocol"] == "within_object_heldout_pose"
 PY
 
-"$MGM_PYTHON" -m torch.distributed.run --standalone --nproc_per_node=4 \
+"$MGM_PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$WARMUP_GPUS" \
   -m experiments.acronym_sdf.warmup \
   --manifest "$ACRONYM_ROOT/sdf_prepared/manifest.json" \
   --official-gripper "$ACRONYM_ROOT/data/franka_gripper_collision_mesh.stl" \
-  --out "$SMOKE_OUT" --width 512 --batch-per-rank 32 \
+  --out "$SMOKE_OUT" --width 512 --batch-per-rank "$BATCH_PER_RANK" \
   --max-steps 2 --min-steps 2 --val-every 1 --snapshot-every 1 \
   --val-repeats 1 --eval-samples 8 --collision-samples 4 --figure-draws 8

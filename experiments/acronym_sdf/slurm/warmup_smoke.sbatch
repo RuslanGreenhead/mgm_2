@@ -14,7 +14,7 @@ if [ -n "${EXPECTED_GIT_COMMIT:-}" ] && [ "$(git rev-parse HEAD)" != "$EXPECTED_
   echo "Checkout changed after submission; refusing to run" >&2
   exit 1
 fi
-export PYTHONPATH="$MGM_PROJECT/src:$MGM_PROJECT"
+export PYTHONPATH="$MGM_PROJECT/src:$MGM_PROJECT${ACRONYM_PYTHON_DEPS:+:$ACRONYM_PYTHON_DEPS}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 
 nvidia-smi -L

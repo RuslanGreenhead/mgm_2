@@ -3,6 +3,7 @@
 import copy
 
 import torch
+from torch.nn.parallel import DistributedDataParallel
 
 from .geometry import inner, path, target
 from .networks import Critic, Generator
@@ -19,6 +20,17 @@ class RMGM:
         self.opt_g = torch.optim.Adam(self.generator.parameters(), lr=config["lr_g"])
         self.opt_c = torch.optim.Adam(self.critic.parameters(), lr=config["lr_c"])
         self.step = 0
+        self.generator_ddp = None
+        self.critic_ddp = None
+
+    def enable_ddp(self):
+        """Synchronize trainable networks; optimizers still own the base modules."""
+        index = self.device.index if self.device.type == "cuda" else None
+        ids = [index] if index is not None else None
+        self.generator_ddp = DistributedDataParallel(self.generator, device_ids=ids,
+                                                      broadcast_buffers=False)
+        self.critic_ddp = DistributedDataParallel(self.critic, device_ids=ids,
+                                                   broadcast_buffers=False)
 
     def initialize_from_denoiser(self, weights: dict):
         self.generator.load_state_dict(weights)
@@ -27,7 +39,9 @@ class RMGM:
 
     def _observation(self, labels: torch.Tensor, detach: bool):
         noise = torch.randn((len(labels), 3, 32, 32), device=self.device)
-        generated = self.generator(noise)
+        generator = (self.generator_ddp if self.generator_ddp is not None
+                     and torch.is_grad_enabled() else self.generator)
+        generated = generator(noise)
         real = target(labels)
         t = torch.rand((len(labels), 1, 1, 1, 1), device=self.device) * 0.5
         flip = torch.randint(0, 2, t.shape, device=self.device)
@@ -44,7 +58,8 @@ class RMGM:
             with torch.no_grad():
                 t, x, velocity = self._observation(labels, True)
             self.opt_c.zero_grad(set_to_none=True)
-            error = self.critic(t, x) - velocity
+            critic = self.critic_ddp if self.critic_ddp is not None else self.critic
+            error = critic(t, x) - velocity
             loss_c = inner(error, error)
             if not torch.isfinite(loss_c):
                 raise FloatingPointError("Nonfinite critic loss")

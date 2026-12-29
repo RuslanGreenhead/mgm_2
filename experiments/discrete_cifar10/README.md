@@ -73,6 +73,42 @@ PYTHONPATH=src:. python -m experiments.discrete_cifar10.sample_grid \
 The command also writes a JSON manifest with the seed, indices, and checkpoint
 steps. These indices refer to **our discrete sampler**; they do not identify
 tiles in the older continuous MGM/OT grids, which used a different generator.
+
+## One-allocation generation screen
+
+`slurm/compare.sbatch` requests two B200s under account `hpc-3058`. It makes
+one warmup grid and 5k-sample FID/IS measurements at 1, 2, and 4 Mimg. It then
+runs **three sequential** R-MGM pilots from scratch, 1 Mimg, and 4 Mimg, all
+with the same 128-base generator, global batch 64, seed, 3,000 joint iterations,
+and 500 critic-only steps. Finally it makes a joint grid and evaluates each
+pilot's final EMA with the same 5k-sample FID/IS protocol. This is an early
+screen (0.192 Mimg presented per joint pilot), not a full-budget comparison.
+
+The job resolves MGM's retained Inception detector and CIFAR training-set FID
+statistics through its existing `dnnlib` cache. `DETECTOR` and `REFERENCE`
+environment variables may point to verified local copies. This reuses MGM's
+feature extractor, real statistics, and FID formula; generated discrete RGB
+bytes are argmax decoded, while MGM's continuous sampler has a different
+decoder. The selection FIDs are therefore internally matched for discrete
+methods, but warmup and Euclidean MGM budgets are distinct. The job records
+asset hashes in `run.json` and writes metric JSONs plus fixed-index grids.
+Each new R-MGM arm runs 20 GPU updates before continuing to the pilot target;
+this checks memory and gradients inside the same allocation. The three pilots
+still run sequentially and use both GPUs through DDP.
+Rerunning the job resumes incomplete pilots from `last.pt` and skips completed
+stages. All three pilots run within one allocation rather than three jobs.
+On ZHORES, after the 4 Mimg warmup checkpoint exists, submit with:
+
+```bash
+mkdir -p "$HOME/cifar10/discrete/logs"
+sbatch --output="$HOME/cifar10/discrete/logs/generation-compare-%j.out" \
+  --export=ALL,CIFAR_PYTHON="$HOME/mgm_2/.venv-zhores-b200/bin/python" \
+  experiments/discrete_cifar10/slurm/compare.sbatch
+```
+
+The output directory is `$HOME/cifar10/discrete/generation-compare/`. Its
+`summary.json` contains six FID/IS rows; `warmup_grid.png` and
+`joint_grid_step3000.png` show the same eight image indices across columns.
 Only `hellinger` and `rgb` R-WGF features are enabled in the pilot config;
 the `dino` feature requires a local frozen TorchScript DINOv2 extractor and
 must be configured before a paper-faithful baseline run.

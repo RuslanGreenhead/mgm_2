@@ -22,13 +22,15 @@ def main():
     parser.add_argument("--seed", type=int, default=2024)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
+    if args.samples < 2 or args.batch < 1 or args.seed < 0:
+        parser.error("samples must be at least two, batch positive, and seed nonnegative")
     device = torch.device(args.device)
     model, kind, step = load_generator(args.checkpoint, device)
     detector = torch.jit.load(args.detector, map_location=device).eval()
     with np.load(args.reference) as reference:
         real_mean, real_cov = reference["mu"], reference["sigma"]
-    sum_features = torch.zeros(2048, device=device, dtype=torch.float64)
-    outer = torch.zeros(2048, 2048, device=device, dtype=torch.float64)
+    sum_features = None
+    outer = None
     probabilities = []
     with torch.no_grad():
         for start in range(0, args.samples, args.batch):
@@ -36,8 +38,14 @@ def main():
             noise = indexed_noise(args.seed, range(start, start + n), device)
             images = decode(model(noise))
             features = detector(images, return_features=True).double()
-            logits = detector(images).float()
-            probabilities.append(logits.softmax(-1).cpu())
+            if sum_features is None:
+                dimension = features.shape[1]
+                if real_mean.shape != (dimension,) or real_cov.shape != (dimension, dimension):
+                    raise ValueError("FID reference dimension does not match detector features")
+                sum_features = torch.zeros(dimension, device=device, dtype=torch.float64)
+                outer = torch.zeros(dimension, dimension, device=device, dtype=torch.float64)
+            # The retained StyleGAN Inception returns class probabilities here.
+            probabilities.append(detector(images, no_output_bias=True).float().cpu())
             sum_features += features.sum(0)
             outer += features.T @ features
     mean = (sum_features / args.samples).cpu().numpy()

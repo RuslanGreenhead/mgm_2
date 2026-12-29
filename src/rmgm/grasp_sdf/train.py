@@ -3,19 +3,23 @@
 import copy
 import argparse
 import json
+import os
 import shutil
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 
 from rmgm.grasp.geometry import inner, path, prior, step, vee
 from rmgm.grasp.noise import perturb_critic_observation
 from rmgm.grasp.ot import paired_targets
 from rmgm.grasp.data import sha256, write_json
 from .data import SDFData, author_imports
-from .models import PoseDenoiser, critic_residual, denoising_loss, generator
+from .models import (DirectPoseCritic, PoseDenoiser, denoising_loss,
+                     draw_mgm, make_mgm_model, predict_mgm_critic)
 
 
 def save_training_checkpoint(path, payload):
@@ -93,13 +97,13 @@ def rfm_loss(model, batch, rng, translation_weight):
 
 
 def mgm_loss(model, critic, batch, rng, critic_update, pairing, translation_weight,
-             critic_noise, ot_epsilon):
+             critic_noise, ot_epsilon, method="mgm"):
     ids, r1, p1, sdf, scale = batch
     if critic_update:
         with torch.no_grad():
-            r0, p0 = generator(model, sdf, scale, rng)
+            r0, p0 = draw_mgm(method, model, sdf, scale, rng)
     else:
-        r0, p0 = generator(model, sdf, scale, rng)
+        r0, p0 = draw_mgm(method, model, sdf, scale, rng)
     r1, p1 = paired_targets(ids, r0, p0, r1, p1, pairing, rng,
                             translation_weight, ot_epsilon, 2000, 1e-3)
     folded = 0.5 * torch.rand(len(r1), 1, device=r1.device, dtype=r1.dtype, generator=rng)
@@ -108,7 +112,7 @@ def mgm_loss(model, critic, batch, rng, critic_update, pairing, translation_weig
     rt, pt, target = path(r0, p0, r1, p1, time)
     if critic_update:
         rt, pt, target = perturb_critic_observation(rt, pt, target, folded, rng, critic_noise)
-    pred = critic_residual(critic, rt, pt, folded, sdf, scale)
+    pred = predict_mgm_critic(method, critic, rt, pt, folded, sdf, scale)
     if critic_update:
         return inner(pred - target, pred - target, translation_weight).mean() / 6
     return (2 * inner(pred, target, translation_weight) - inner(pred, pred, translation_weight)).mean() / 6
@@ -116,22 +120,40 @@ def mgm_loss(model, critic, batch, rng, critic_update, pairing, translation_weig
 
 def fit(args):
     """Train from an explicit prepared SDF manifest; save each stage."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    distributed = world_size > 1
+    if distributed:
+        if args.method != "mgm_matched_prior":
+            raise ValueError("This DDP pilot supports only mgm_matched_prior")
+        if str(args.device).startswith("cuda"):
+            torch.cuda.set_device(local_rank)
+            args.device = f"cuda:{local_rank}"
+            dist.init_process_group("nccl", device_id=torch.device(args.device))
+        else:
+            dist.init_process_group("gloo")
+    args.world_size = world_size
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     torch.set_num_threads(args.cpu_threads)
     data = SDFData(args.manifest, args.device)
-    rng = torch.Generator(device=args.device).manual_seed(args.seed + 10000)
+    rng = torch.Generator(device=args.device).manual_seed(args.seed + 10000 + rank)
     output = Path(args.out)
     output.mkdir(parents=True, exist_ok=True)
     is_mgm = args.method.startswith("mgm")
-    model = PoseDenoiser(args.width).to(args.device) if is_mgm else native_model(args.width, args.batch).to(args.device)
+    direct_mgm = args.method == "mgm_matched_prior"
+    model = make_mgm_model(args.method, args.width).to(args.device) if is_mgm else native_model(args.width, args.batch).to(args.device)
     if args.method == "rmf_mt_native":
         model.double()  # The released geomstats SO(3) path uses float64.
         torch.set_default_dtype(torch.float64)
     critic = None
     if is_mgm:
-        # Train a single denoiser, then copy *all* weights to both independent models.
-        if args.resume:
+        # The direct variant has no denoising stage and an independent field critic.
+        if direct_mgm:
+            if args.denoiser_init or args.warmup_only or args.denoiser_steps != 0:
+                raise ValueError("Matched-prior R-MGM requires no denoiser initialization or steps")
+        elif args.resume:
             pass  # The exact model, critic, optimizers, and RNG are restored below.
         elif args.denoiser_init:
             initial = torch.load(args.denoiser_init, map_location=args.device, weights_only=False)
@@ -152,16 +174,20 @@ def fit(args):
                         "sigma_max": 2.5, "manifest_sha256": sha256(args.manifest)}, output / "denoiser.pt")
         if args.warmup_only:
             return output / "denoiser.pt"
-        critic = copy.deepcopy(model)
+        critic = DirectPoseCritic(args.width).to(args.device) if direct_mgm else copy.deepcopy(model)
+        if distributed:
+            device_ids = [local_rank] if str(args.device).startswith("cuda") else None
+            model = DistributedDataParallel(model, device_ids=device_ids)
+            critic = DistributedDataParallel(critic, device_ids=device_ids)
         critic_opt = torch.optim.Adam(critic.parameters(), lr=args.lr)
-        pairing = {"mgm": "independent", "mgm_ot_exact": "exact",
+        pairing = {"mgm": "independent", "mgm_matched_prior": "independent", "mgm_ot_exact": "exact",
                    "mgm_ot_sinkhorn": "sinkhorn"}[args.method]
         warmup_critic_loss = 0.0
         if not args.resume:
             for warmup_step in range(1, args.critic_warmup + 1):
                 batch = data.batch(args.batch, rng)
                 loss = mgm_loss(model, critic, batch, rng, True, pairing,
-                                args.translation_weight, args.critic_noise, args.ot_epsilon)
+                                args.translation_weight, args.critic_noise, args.ot_epsilon, args.method)
                 critic_opt.zero_grad(set_to_none=True)
                 loss.backward()
                 critic_opt.step()
@@ -170,8 +196,13 @@ def fit(args):
                     raise FloatingPointError("Non-finite critic warmup loss")
                 warmup_critic_loss += critic_value
                 if args.monitor and (warmup_step % 100 == 0 or warmup_step == args.critic_warmup):
-                    print(json.dumps({"phase": "critic_warmup", "step": warmup_step,
-                                      "critic_loss_mean": warmup_critic_loss / warmup_step}), flush=True)
+                    mean = torch.tensor(warmup_critic_loss / warmup_step, device=args.device)
+                    if distributed:
+                        dist.all_reduce(mean)
+                        mean /= world_size
+                    if rank == 0:
+                        print(json.dumps({"phase": "critic_warmup", "step": warmup_step,
+                                          "critic_loss_mean": float(mean)}), flush=True)
     if args.method == "rmf_mt_native":
         # Match the released Lightning optimizer and one-cycle schedule.
         from src.models.pcgrad import PCGrad
@@ -197,6 +228,8 @@ def fit(args):
         saved = torch.load(checkpoint_path, map_location=args.device, weights_only=False)
         if saved["method"] != args.method or saved["manifest_sha256"] != sha256(args.manifest):
             raise ValueError("Resume method or dataset mismatch")
+        if saved["config"].get("world_size", 1) != world_size:
+            raise ValueError("Resume requires the original number of workers")
         for key in ("seed", "width", "batch", "lr", "translation_weight", "critic_warmup", "critic_steps",
                     "critic_noise", "ot_epsilon"):
             if saved["config"][key] != getattr(args, key):
@@ -205,20 +238,21 @@ def fit(args):
             raise ValueError("Requested iteration limit precedes the saved checkpoint")
         if scheduler and saved["config"]["iterations"] != args.iterations:
             raise ValueError("The native RMF-MT learning-rate schedule requires the original iteration limit")
-        model.load_state_dict(saved["model"])
+        (model.module if distributed else model).load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         if scheduler:
             scheduler.load_state_dict(saved["scheduler"])
         if critic:
-            critic.load_state_dict(saved["critic"])
+            (critic.module if distributed else critic).load_state_dict(saved["critic"])
             critic_opt.load_state_dict(saved["critic_optimizer"])
-        rng.set_state(saved["rng"].cpu())
-        torch.set_rng_state(saved["torch_rng"].cpu())
-        np.random.set_state(saved["numpy_rng"])
+        rank_state = saved["rank_states"][rank] if distributed else saved
+        rng.set_state(rank_state["rng"].cpu())
+        torch.set_rng_state(rank_state["torch_rng"].cpu())
+        np.random.set_state(rank_state["numpy_rng"])
         if str(args.device).startswith("cuda"):
-            torch.cuda.set_rng_state(saved["cuda_rng"].cpu(), args.device)
+            torch.cuda.set_rng_state(rank_state["cuda_rng"].cpu(), args.device)
         start = saved["step"]
-        if history.exists():
+        if rank == 0 and history.exists():
             kept = [line for line in history.read_text().splitlines()
                     if json.loads(line)["step"] <= start]
             history.write_text("\n".join(kept) + ("\n" if kept else ""))
@@ -229,11 +263,28 @@ def fit(args):
                     best_score, best_step = score, event["step"]
     elif checkpoint_path.exists():
         raise FileExistsError(f"Run exists; use --resume: {checkpoint_path}")
-    if not latest_alias.exists() and not latest_alias.is_symlink():
+    if rank == 0 and not latest_alias.exists() and not latest_alias.is_symlink():
         latest_alias.symlink_to(checkpoint_path.name)
 
     def record(iteration, generator_loss, critic_loss, generator_updates, critic_updates, train_seconds):
         nonlocal best_score, best_step
+        if distributed:
+            values = torch.tensor([generator_loss or 0.0, critic_loss or 0.0],
+                                  device=args.device)
+            dist.all_reduce(values)
+            generator_loss = float(values[0] / world_size) if generator_loss is not None else None
+            critic_loss = float(values[1] / world_size) if critic_loss is not None else None
+        rank_state = {"rng": rng.get_state(), "torch_rng": torch.get_rng_state(),
+                      "numpy_rng": np.random.get_state(),
+                      "cuda_rng": torch.cuda.get_rng_state(args.device)
+                      if str(args.device).startswith("cuda") else None}
+        rank_states = None
+        if distributed:
+            rank_states = [None] * world_size
+            dist.all_gather_object(rank_states, rank_state)
+        if rank != 0:
+            dist.barrier(device_ids=[local_rank] if str(args.device).startswith("cuda") else None)
+            return
         checkpoint = {"method": args.method, "step": iteration, "model": model.state_dict(),
                       "critic": critic.state_dict() if critic else None,
                       "optimizer": optimizer.state_dict(),
@@ -244,6 +295,11 @@ def fit(args):
                       "cuda_rng": torch.cuda.get_rng_state(args.device)
                       if str(args.device).startswith("cuda") else None,
                       "config": vars(args), "manifest_sha256": sha256(args.manifest)}
+        checkpoint.update(rank_state)
+        if distributed:
+            checkpoint["model"] = model.module.state_dict()
+            checkpoint["critic"] = critic.module.state_dict()
+            checkpoint["rank_states"] = rank_states
         save_training_checkpoint(checkpoint_path, checkpoint)
         permanent = args.monitor and (iteration == 0 or
                                       iteration % args.snapshot_every == 0 or
@@ -282,6 +338,8 @@ def fit(args):
         np.random.set_state(checkpoint["numpy_rng"])
         if str(args.device).startswith("cuda"):
             torch.cuda.set_rng_state(checkpoint["cuda_rng"].cpu(), args.device)
+        if distributed:
+            dist.barrier(device_ids=[local_rank] if str(args.device).startswith("cuda") else None)
 
     if args.monitor and not args.resume and is_mgm:
         record(0, None, warmup_critic_loss / args.critic_warmup,
@@ -293,7 +351,7 @@ def fit(args):
         if is_mgm:
             for _ in range(args.critic_steps):
                 loss_c = mgm_loss(model, critic, data.batch(args.batch, rng), rng, True,
-                                  pairing, args.translation_weight, args.critic_noise, args.ot_epsilon)
+                                  pairing, args.translation_weight, args.critic_noise, args.ot_epsilon, args.method)
                 critic_opt.zero_grad(set_to_none=True)
                 loss_c.backward()
                 critic_opt.step()
@@ -304,7 +362,7 @@ def fit(args):
                 critic_count += 1
             critic.requires_grad_(False)
             loss = mgm_loss(model, critic, data.batch(args.batch, rng), rng, False,
-                            pairing, args.translation_weight, args.critic_noise, args.ot_epsilon)
+                            pairing, args.translation_weight, args.critic_noise, args.ot_epsilon, args.method)
         elif args.method == "rfm":
             loss = rfm_loss(model, data.batch(args.batch, rng), rng, args.translation_weight)
         else:
@@ -339,6 +397,8 @@ def fit(args):
             generator_sum = critic_sum = 0.0
             generator_count = critic_count = 0
             interval_start = time.perf_counter()
+    if distributed:
+        dist.destroy_process_group()
     return output / "last.pt"
 
 
@@ -348,7 +408,7 @@ def sample(method, model, sdf, scale, rng, steps=1):
     if method.startswith("mgm"):
         if steps != 1:
             raise ValueError("R-MGM uses exactly one denoiser evaluation")
-        return generator(model, sdf, scale, rng)
+        return draw_mgm(method, model, sdf, scale, rng)
     rotation, translation = prior(len(sdf), rng, sdf.device)
     rotation, translation = rotation.to(sdf.dtype), translation.to(sdf.dtype)
     for i in range(steps):

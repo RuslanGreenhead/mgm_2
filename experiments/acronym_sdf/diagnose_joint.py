@@ -9,7 +9,8 @@ import torch
 
 from rmgm.grasp.data import sha256
 from rmgm.grasp_sdf.data import SDFData
-from rmgm.grasp_sdf.models import PoseDenoiser, generator
+from rmgm.grasp_sdf.models import (DirectPoseCritic, PoseDenoiser,
+                                  draw_mgm, make_mgm_model)
 from rmgm.grasp_sdf.train import mgm_loss
 
 
@@ -22,10 +23,11 @@ def gradient_norm(module):
 
 def fixed_batch_losses(model, critic, data, config, batch_size, seed, device):
     """Measure critic and generator loss and gradients on repeatable draws."""
-    pairing = {"mgm": "independent", "mgm_ot_exact": "exact",
+    pairing = {"mgm": "independent", "mgm_matched_prior": "independent",
+               "mgm_ot_exact": "exact",
                "mgm_ot_sinkhorn": "sinkhorn"}[config["method"]]
     shared = (pairing, config["translation_weight"], config["critic_noise"],
-              config["ot_epsilon"])
+              config["ot_epsilon"], config["method"])
     critic.zero_grad(set_to_none=True)
     rng = torch.Generator(device=device).manual_seed(seed)
     critic_loss = mgm_loss(model, critic, data.batch(batch_size, rng), rng, True, *shared)
@@ -44,12 +46,12 @@ def fixed_batch_losses(model, critic, data, config, batch_size, seed, device):
 
 
 @torch.no_grad()
-def proposal_stats(model, obj, samples, seed, device):
+def proposal_stats(method, model, obj, samples, seed, device):
     """Check whether proposals have escaped the normalized grasp region."""
     rng = torch.Generator(device=device).manual_seed(seed)
     sdf = obj["sdf"].expand(samples, -1, -1, -1)
     scale = obj["scale"].expand(samples)
-    _, translation = generator(model, sdf, scale, rng)
+    _, translation = draw_mgm(method, model, sdf, scale, rng)
     radius = translation.norm(dim=-1)
     real = obj["p"][obj["indices"]["val"]]
     return {"object": obj["id"], "samples": samples,
@@ -82,14 +84,15 @@ def main():
         if state["manifest_sha256"] != manifest_hash or not state["method"].startswith("mgm"):
             raise ValueError(f"Checkpoint is not R-MGM on this data: {checkpoint}")
         config = dict(state["config"], method=state["method"])
-        model = PoseDenoiser(config["width"]).to(args.device).eval()
-        critic = PoseDenoiser(config["width"]).to(args.device).eval()
+        model = make_mgm_model(config["method"], config["width"]).to(args.device).eval()
+        critic = (DirectPoseCritic(config["width"]) if config["method"] == "mgm_matched_prior"
+                  else PoseDenoiser(config["width"])).to(args.device).eval()
         model.load_state_dict(state["model"])
         critic.load_state_dict(state["critic"])
         report = {"checkpoint": str(Path(checkpoint).resolve()), "step": state["step"]}
         report.update(fixed_batch_losses(model, critic, data, config, args.batch_size,
                                          args.seed, args.device))
-        report["objects"] = [proposal_stats(model, obj, args.samples,
+        report["objects"] = [proposal_stats(config["method"], model, obj, args.samples,
                                              args.seed + index, args.device)
                              for index, obj in enumerate(data.objects)]
         reports.append(report)

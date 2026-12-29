@@ -15,7 +15,7 @@ import torch
 
 from rmgm.grasp.data import load_mesh, sha256, write_json
 from rmgm.grasp_sdf.data import SDFData
-from rmgm.grasp_sdf.models import PoseDenoiser
+from rmgm.grasp_sdf.models import make_mgm_model
 from rmgm.grasp_sdf.train import native_model, sample
 
 
@@ -27,6 +27,7 @@ PANELS = (("reference", 0, "ACRONYM positive grasps"),
           ("rfm", 50, "RFM · 50 steps"))
 
 METHOD_TITLES = {"mgm": "R-MGM", "mgm_ot_exact": "R-MGM · exact OT",
+                 "mgm_matched_prior": "R-MGM · matched prior",
                  "mgm_ot_sinkhorn": "R-MGM · Sinkhorn OT",
                  "rmf_mt_native": "RMF-MT", "rfm": "RFM"}
 
@@ -88,7 +89,7 @@ def load_panel(checkpoint, manifest_path, sdf, scale, steps, seed, device, state
     if state["manifest_sha256"] != sha256(manifest_path):
         raise ValueError(f"Checkpoint uses another prepared dataset: {checkpoint}")
     method = state["method"]
-    model = (PoseDenoiser(state["config"]["width"]) if method.startswith("mgm") else
+    model = (make_mgm_model(method, state["config"]["width"]) if method.startswith("mgm") else
              native_model(state["config"]["width"], state["config"]["batch"]))
     model.load_state_dict(state["model"])
     model.to(device).eval()

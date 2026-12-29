@@ -5,7 +5,7 @@ import math
 import torch
 from torch import nn
 
-from rmgm.grasp.geometry import exp, log
+from rmgm.grasp.geometry import exp, log, prior
 
 
 class SDFEncoder(nn.Module):
@@ -50,6 +50,62 @@ class PoseDenoiser(nn.Module):
                        scale.reshape(-1, 1), 0.25 * sigma.log()), -1)
         raw = self.output(self.hidden(self.input(x)))
         return rotation @ exp(c_out * raw[:, :3]), c_skip * translation + c_out * raw[:, 3:]
+
+
+class DirectPoseGenerator(nn.Module):
+    """One-step SDF-conditioned residual map from the RFM pose prior."""
+
+    def __init__(self, width=512, depth=4):
+        super().__init__()
+        self.encoder = SDFEncoder()
+        self.input = nn.Linear(256 + 9 + 3 + 1, width)
+        self.hidden = nn.Sequential(nn.ReLU(), *[layer for _ in range(depth)
+                                                  for layer in (nn.Linear(width, width), nn.ReLU())])
+        self.output = nn.Linear(width, 6)
+        nn.init.normal_(self.output.weight, std=0.01)
+        nn.init.zeros_(self.output.bias)
+
+    def forward(self, rotation, translation, sdf, scale):
+        x = torch.cat((self.encoder(sdf), rotation.flatten(1), translation,
+                       scale.reshape(-1, 1)), -1)
+        delta = self.output(self.hidden(self.input(x)))
+        return rotation @ exp(delta[:, :3]), translation + delta[:, 3:]
+
+
+class DirectPoseCritic(nn.Module):
+    """SDF-conditioned tangent field, independent of the direct generator."""
+
+    def __init__(self, width=512, depth=4):
+        super().__init__()
+        self.encoder = SDFEncoder()
+        self.input = nn.Linear(256 + 9 + 3 + 1 + 1, width)
+        self.hidden = nn.Sequential(nn.ReLU(), *[layer for _ in range(depth)
+                                                  for layer in (nn.Linear(width, width), nn.ReLU())])
+        self.output = nn.Linear(width, 6)
+
+    def forward(self, rotation, translation, folded_time, sdf, scale):
+        x = torch.cat((self.encoder(sdf), rotation.flatten(1), translation,
+                       scale.reshape(-1, 1), folded_time), -1)
+        return self.output(self.hidden(self.input(x)))
+
+
+def make_mgm_model(method, width):
+    """Construct the generator saved by an R-MGM checkpoint."""
+    return DirectPoseGenerator(width) if method == "mgm_matched_prior" else PoseDenoiser(width)
+
+
+def draw_mgm(method, model, sdf, scale, rng):
+    """Draw from the method's explicit pose prior and apply one model call."""
+    if method == "mgm_matched_prior":
+        rotation, translation = prior(len(sdf), rng, sdf.device, sdf.dtype)
+        return model(rotation, translation, sdf, scale)
+    return generator(model, sdf, scale, rng)
+
+
+def predict_mgm_critic(method, critic, rotation, translation, folded_time, sdf, scale):
+    if method == "mgm_matched_prior":
+        return critic(rotation, translation, folded_time, sdf, scale)
+    return critic_residual(critic, rotation, translation, folded_time, sdf, scale)
 
 
 def folded_edm_sigma(batch, device, rng, sigma_max=2.5):

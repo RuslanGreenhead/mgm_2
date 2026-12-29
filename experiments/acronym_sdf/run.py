@@ -12,11 +12,11 @@ from scipy.spatial.transform import Rotation
 from rmgm.grasp.data import sha256, write_json
 from rmgm.grasp.evaluation import product_distance2, static_geometry
 from rmgm.grasp_sdf.data import SDFData, prepare
-from rmgm.grasp_sdf.models import PoseDenoiser
+from rmgm.grasp_sdf.models import make_mgm_model
 from rmgm.grasp_sdf.train import fit, native_model, sample
 
 
-METHODS = ("mgm", "mgm_ot_exact", "mgm_ot_sinkhorn", "rfm", "rmf_mt_native")
+METHODS = ("mgm", "mgm_matched_prior", "mgm_ot_exact", "mgm_ot_sinkhorn", "rfm", "rmf_mt_native")
 
 
 def evaluate(args):
@@ -26,7 +26,7 @@ def evaluate(args):
         raise ValueError("Checkpoint and evaluation manifests differ")
     method = state["method"]
     data = SDFData(args.manifest, args.device)
-    model = (PoseDenoiser(state["config"]["width"]) if method.startswith("mgm") else
+    model = (make_mgm_model(method, state["config"]["width"]) if method.startswith("mgm") else
              native_model(state["config"]["width"], state["config"]["batch"]))
     model.load_state_dict(state["model"])
     model.to(args.device).eval()

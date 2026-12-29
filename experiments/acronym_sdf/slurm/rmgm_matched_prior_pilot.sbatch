@@ -55,7 +55,7 @@ if [ "$PILOT_RESUME" = 1 ]; then
   resume_args+=(--resume)
 fi
 "$MGM_PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$PILOT_GPUS" \
-  -m experiments.acronym_sdf.run train \
+  -m -- experiments.acronym_sdf.run train \
   --manifest "$MANIFEST" --method mgm_matched_prior \
   --out "$PILOT_OUT" --seed 0 --device cuda --width 512 --batch "$BATCH_PER_GPU" \
   --denoiser-steps 0 --iterations 5000 \

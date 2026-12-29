@@ -121,21 +121,24 @@ existing `rmgm.grasp.cli prepare`, then pass that manifest to this SDF prepare
 step. Full-data preprocessing and memory use still need a cluster pilot before
 the run is described as benchmark-ready.
 
-## Matched-prior pilot (one seed, two B200s)
+## Matched-prior pilot (one seed, two or four GPUs)
 
 `mgm_matched_prior` is a separate ablation. It draws the same Haar SO(3) and
 unit-Gaussian translation prior as RFM and RMF-MT, then applies one
 SDF-conditioned pose residual. Its critic is an independently initialized
 SDF-conditioned tangent field. It has no denoising stage. The pilot retains
 the current R-MGM path objective, 0.02 critic-only path noise, 500 critic-only
-updates, and five critic updates per generator update. Two DDP ranks each use
-batch 64, giving global batch 128. The run makes 5,000 generator updates for
+updates, and five critic updates per generator update. Two DDP ranks use
+batch 64 each, or four ranks use batch 32 each, giving global batch 128.
+The run makes 5,000 generator updates for
 seed 0 and keeps validation metrics and Mug/Table figures every 500 updates.
 It is not the legacy point-cloud architecture or a reproduction of its scores.
 
-Submit `slurm/rmgm_matched_prior_pilot.sbatch` with the cluster environment
-variables shown in the cluster command. `PILOT_RESUME=1` resumes the same
-two-rank run from `last.pt`. Validation uses the existing held-out poses;
+Submit `slurm/rmgm_matched_prior_pilot.sbatch` with `PILOT_GPUS=2` or `4` and
+the matching `sbatch --gres=gpu:N` request. The V100 environment already has
+the grasp dependencies; the B200 environment still uses its optional
+`ACRONYM_PYTHON_DEPS` overlay. `PILOT_RESUME=1` resumes the same worker count
+from `last.pt`. Validation uses the existing held-out poses;
 the test split remains unused during pilot selection.
 
 ## Grasp proposal figures
